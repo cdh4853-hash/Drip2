@@ -33,7 +33,7 @@ select option { background: #2e2e2c; color: #f0ede8; }
 // ※ 이 파일은 배포용(사전 변환본)이에요. 수정은 원본(JSX) 파일에서 하고 다시 변환해요.
 // ════════════════════════════════════════════
 // ★ 앱 버전 — 배포할 때마다 이 값만 바꾸면, 켜져 있는 모든 화면(전광판 등)이 10분 안에 자동 새로고침됨
-const APP_VERSION="2026-11-09-v2";
+const APP_VERSION="2026-11-12-v4";
 // 대량납품 업체 판별 (DB에 use_vendor 설정이 없을 때의 기본값 판단용)
 const BULK_CH = "대량납품";
 const isBulkCh = name => (name || "").trim() === BULK_CH;
@@ -8821,48 +8821,95 @@ function PlanPicker({ sb, orders, date, pMaster, onPick }) {
 // ── 생산계획 탭: 생산계획 시트(업로드·총생산계획·온라인/매장 출고표) 통합 ──
 // ── 헤더용: Drip1 생산계획 불러오기 (읽기 전용 — drip1_* 테이블은 조회만) ──
 function Drip1PlanBox({ sb }) {
+  // Drip1 생산계획 — 계획은 원재료(원두) 기준, 실적은 그 원재료로 만든 생산제품 전체를 합산 (drip1_* 테이블은 조회만)
+  //  · 계획 단계에선 어떤 제품(일반/마티에 등)으로 만들지 정해지지 않으므로 원재료 코드로 계획과 실적을 맞춤
+  //  · 실제로 만든 생산제품은 원재료 아래에 제품별로 나눠서 표시
   const h = React.createElement;
   const [day, setDay] = useState(today());
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState("");
-  const nm = (code, pn) => { const m = /\[(.*?)\]/.exec(pn || ""); const pre = String(pn || "").split(" 1개")[0].replace("드립백", "").trim(); return (pre ? pre + " " : "") + (m ? m[1] : (pn || code)); };
+  const shortProd = n => String(n || "").replace(/\s*1개입?\s*/, " ").replace(/\s{2,}/g, " ").trim();
   const load = async () => {
     try {
       const { data: hist, error: e1 } = await sb.from("drip1_plan_history").select("id").eq("prod_date", day);
       if (e1) throw e1;
       const ids = (hist || []).map(x => x.id);
       let bt = [];
-      if (ids.length) { const { data, error } = await sb.from("drip1_plan_history_batches").select("product_code,product_name,qty,plan_id").in("plan_id", ids); if (error) throw error; bt = data || []; }
-      const { data: pr, error: e3 } = await sb.from("drip1_prod_records").select("product_code,qty,actual_qty,expected_qty,is_deleted").eq("date", day);
+      if (ids.length) { const { data, error } = await sb.from("drip1_plan_history_batches").select("code,name,qty,use_kg").in("plan_id", ids); if (error) throw error; bt = data || []; }
+      const { data: pr, error: e3 } = await sb.from("drip1_prod_records").select("code,item_name,product_code,product_name,qty,actual_qty,expected_qty,input_g,is_deleted").eq("date", day);
       if (e3) throw e3;
-      const made = {}, exp = {};
-      (pr || []).filter(r => !r.is_deleted).forEach(r => { const k = r.product_code; made[k] = (made[k] || 0) + (Number(r.actual_qty ?? r.qty) || 0); exp[k] = (exp[k] || 0) + (Number(r.expected_qty) || 0); });
       const m = new Map();
-      bt.forEach(b => { const k = b.product_code; const o = m.get(k) || { code: k, name: nm(k, b.product_name), plan: 0 }; o.plan += Number(b.qty) || 0; m.set(k, o); });
-      const out = [...m.values()].map(o => { const mk = made[o.code] || 0; const done = mk > 0 && (mk >= o.plan || (exp[o.code] || 0) >= o.plan); return { ...o, made: mk, done, pct: o.plan ? Math.min(100, Math.round(mk / o.plan * 100)) : 0 }; });
-      out.sort((a, b) => (a.done - b.done));
+      const get = (raw, rawName) => {
+        const k = raw || "-";
+        if (!m.has(k)) m.set(k, { code: k, name: rawName || k, plan: 0, made: 0, exp: 0, planKg: 0, inKg: 0, prods: new Map() });
+        const o = m.get(k);
+        if ((o.name === k || !o.name) && rawName) o.name = rawName;
+        return o;
+      };
+      bt.forEach(b => { const o = get(b.code, b.name); o.plan += Number(b.qty) || 0; o.planKg += Number(b.use_kg) || 0; });
+      (pr || []).filter(r => !r.is_deleted).forEach(r => {
+        const o = get(r.code, r.item_name);
+        const q = Number(r.actual_qty ?? r.qty) || 0;
+        o.made += q;
+        o.exp += Number(r.expected_qty) || 0;
+        o.inKg += (Number(r.input_g) || 0) / 1000; // 원재료 투입량 (g → kg)
+        const pk = r.product_code || "-";
+        const p = o.prods.get(pk) || { code: pk, name: shortProd(r.product_name) || pk, qty: 0 };
+        p.qty += q;
+        o.prods.set(pk, p);
+      });
+      const out = [...m.values()].filter(o => o.plan > 0 || o.planKg > 0 || o.made > 0 || o.inKg > 0).map(o => {
+        const extra = o.planKg <= 0 && o.plan <= 0; // 계획에 없던 원재료로 생산
+        // 원재료 기준 완료: 계획 kg만큼 투입했으면 완료 (kg 정보가 없는 옛 계획은 수량으로 판단)
+        const done = !extra && (o.inKg > 0 || o.made > 0) && (o.planKg > 0 ? o.inKg >= o.planKg - 0.005 : (o.made >= o.plan || o.exp >= o.plan));
+        const prods = [...o.prods.values()].sort((a, b) => b.qty - a.qty);
+        return { ...o, prods, extra, done, pct: o.planKg > 0 ? Math.min(100, Math.round(o.inKg / o.planKg * 100)) : o.plan ? Math.min(100, Math.round(o.made / o.plan * 100)) : 0 };
+      });
+      const rank = o => o.extra ? 3 : o.done ? 2 : (o.inKg > 0 || o.made > 0) ? 0 : 1; // 진행중 → 대기 → 완료 → 계획외
+      out.sort((a, b) => rank(a) - rank(b) || b.planKg - a.planKg || b.plan - a.plan || b.made - a.made);
       setRows(out); setErr("");
     } catch (e) { setErr(e.message || String(e)); }
   };
   useEffect(() => { setRows(null); load(); const t = setInterval(() => { if (!document.hidden) load(); }, 90000); return () => clearInterval(t); }, [day]);
   const mmdd = String(day).slice(5).replace("-", "/");
   const nb = { background: "rgba(255,255,255,.1)", border: "none", color: "#c8c8b8", borderRadius: 5, cursor: "pointer", padding: "0 7px", fontSize: 12, fontFamily: "inherit" };
-  const doneN = (rows || []).filter(r => r.done).length;
-  return h("div", { style: { display: "flex", flexDirection: "column", gap: 4, padding: "6px 14px", background: "rgba(255,255,255,.07)", border: "1px solid #c8821a66", borderRadius: 10, lineHeight: 1.3, maxWidth: 640 } },
-    h("div", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#f5c97a", fontWeight: 700 } },
+  const planned = (rows || []).filter(r => !r.extra);
+  const doneN = planned.filter(r => r.done).length;
+  const kg = v => (Math.round(v * 100) / 100).toLocaleString(undefined, { maximumFractionDigits: 2 }) + "kg";
+  const started = r => r.inKg > 0 || r.made > 0;
+  // 펼치기/접기 (브라우저에 상태 기억, 기본은 접힘)
+  const [open, setOpen] = useState(() => { try { return localStorage.getItem("drip2_d1open") === "1"; } catch { return false; } });
+  const toggle = () => setOpen(v => { const n = !v; try { localStorage.setItem("drip2_d1open", n ? "1" : "0"); } catch {} return n; });
+  const row = r => {
+    const go = started(r);
+    const st = r.extra ? "계획외" : r.done ? "생산완료" : go ? r.pct + "%" : "대기";
+    const stColor = r.extra ? "#8ac8f0" : r.done ? "#81c784" : go ? "#f2c94c" : "#8a9a88";
+    const bg = r.extra ? "rgba(100,181,246,.10)" : r.done ? "rgba(129,199,132,.10)" : go ? "rgba(242,201,76,.10)" : "rgba(255,255,255,.04)";
+    const cell = (w, txt, st2) => h("span", { style: { minWidth: w, fontVariantNumeric: "tabular-nums", ...st2 } }, txt);
+    return h("div", { key: r.code, style: { display: "flex", alignItems: "center", gap: 8, fontSize: 11, padding: "3px 8px", borderRadius: 6, background: bg, whiteSpace: "nowrap" } },
+      cell(14, r.extra ? "➕" : r.done ? "✅" : go ? "⏳" : "▫️"),
+      cell(70, r.name, { fontWeight: 700, color: "#e8f0e0", maxWidth: 110, overflow: "hidden", textOverflow: "ellipsis" }),
+      cell(78, r.extra ? "계획 없음" : kg(r.planKg), { color: "#f5c97a", fontWeight: 700, textAlign: "right" }),
+      cell(78, r.extra ? "" : "예상 " + r.plan.toLocaleString() + "개", { color: "#c8c8b8", textAlign: "right" }),
+      cell(56, st, { color: stColor, fontWeight: 700, textAlign: "center" }),
+      cell(82, go ? "투입 " + kg(r.inKg) : "", { color: "#a8b8a0", textAlign: "right" }),
+      r.prods.length > 0 && h("span", { style: { color: "#c8c8b8", borderLeft: "1px solid rgba(255,255,255,.2)", paddingLeft: 8 } }, r.prods.map(p => p.name + " " + p.qty.toLocaleString() + "개").join(" · ")));
+  };
+  const totPlanKg = planned.reduce((a, r) => a + r.planKg, 0);
+  const totPlanQty = planned.reduce((a, r) => a + r.plan, 0);
+  return h("div", { style: { display: "flex", flexDirection: "column", gap: 4, padding: "6px 14px", background: "rgba(255,255,255,.07)", border: "1px solid #c8821a66", borderRadius: 10, lineHeight: 1.3, maxWidth: 760 } },
+    h("div", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#f5c97a", fontWeight: 700, flexWrap: "wrap" } },
       "🗓 Drip1 생산계획",
       h("button", { style: nb, onClick: () => setDay(addDays(day, -1)) }, "◀"),
       h("span", { style: { color: "#e8f0e0", fontVariantNumeric: "tabular-nums" } }, mmdd),
       h("button", { style: nb, onClick: () => setDay(addDays(day, 1)) }, "▶"),
       day !== today() && h("button", { style: nb, onClick: () => setDay(today()) }, "오늘"),
-      rows && rows.length > 0 && h("span", { style: { color: "#a8b8a0", fontWeight: 400 } }, "완료 ", h("b", { style: { color: "#81c784" } }, doneN), "/", rows.length)),
+      planned.length > 0 && h("span", { style: { color: "#a8b8a0", fontWeight: 400 } }, "완료 ", h("b", { style: { color: "#81c784" } }, doneN), "/", planned.length, " · ", kg(totPlanKg), " · 예상 ", totPlanQty.toLocaleString(), "개"),
+      rows && rows.length > 0 && h("button", { style: { ...nb, padding: "1px 9px", color: "#f5c97a", border: "1px solid #c8821a55" }, onClick: toggle }, open ? "접기 ▲" : "펼치기 ▼")),
     err ? h("div", { style: { fontSize: 11, color: "#ef9a9a" } }, "불러오기 실패: " + err)
       : rows === null ? h("div", { style: { fontSize: 11, color: "#8a9a88" } }, "불러오는 중...")
       : rows.length === 0 ? h("div", { style: { fontSize: 11, color: "#8a9a88" } }, "이 날짜의 Drip1 생산계획이 없어요.")
-      : h("div", { style: { display: "flex", flexWrap: "wrap", gap: 5 } }, rows.map(r =>
-          h("span", { key: r.code, title: r.code + " · 계획 " + r.plan.toLocaleString() + " / 생산 " + r.made.toLocaleString(), style: { display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, padding: "2px 8px", borderRadius: 12, whiteSpace: "nowrap", background: r.done ? "rgba(129,199,132,.18)" : r.made > 0 ? "rgba(242,201,76,.16)" : "rgba(255,255,255,.07)", border: "1px solid " + (r.done ? "#81c78488" : r.made > 0 ? "#f2c94c88" : "#6a6a6488"), color: r.done ? "#a5d6a7" : "#e8f0e0" } },
-            r.done ? "✅" : r.made > 0 ? "⏳" : "▫️", r.name, h("b", { style: { color: r.done ? "#81c784" : "#f5c97a", fontVariantNumeric: "tabular-nums" } }, r.plan.toLocaleString()),
-            h("span", { style: { fontSize: 10, color: r.done ? "#81c784" : r.made > 0 ? "#f2c94c" : "#8a9a88", fontWeight: 700 } }, r.done ? "생산완료" : r.made > 0 ? r.pct + "%" : "대기")))));
+      : open && h("div", { style: { display: "flex", flexDirection: "column", gap: 3 } }, rows.map(row)));
 }
 
 function PlanTab({ sb, user, orders, date, onDate }) {
