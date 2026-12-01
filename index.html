@@ -3821,7 +3821,8 @@ function MultiTrendSvgChart({
 function StackedBarChart({
   data,
   unit = "개",
-  height = 220
+  height = 220,
+  hint = "업체별"
 }) {
   // 가로 스크롤이 생기면 기본으로 맨 오른쪽(최근 날짜)을 보여줌 — 데이터 개수나 마지막 항목이 바뀔 때만 다시 이동
   const scrollRef = useRef(null);
@@ -3922,7 +3923,7 @@ function StackedBarChart({
       color: "#6a7a68",
       marginTop: 4
     }
-  }, "💡 막대에 마우스를 올리면 업체별 수치가 보여요.", data.length * 44 > 360 ? " 좌우로 밀면 이전 날짜를 볼 수 있어요." : ""));
+  }, "💡 막대에 마우스를 올리면 " + hint + " 수치가 보여요.", data.length * 44 > 360 ? " 좌우로 밀면 이전 날짜를 볼 수 있어요." : ""));
 }
 function ChartLegend({
   items
@@ -9651,7 +9652,7 @@ function App() {
     setMcErr("");
     const from = fromYm + "-01",
       toEx = mcYmAdd(toYm, 1) + "-01";
-    const [ordRes, noteRes] = await Promise.all([fetchAllRows(() => sb.from("drip2_orders").select("p_code,channel,qty,plan_date").eq("status", "완료").gte("plan_date", from).lt("plan_date", toEx).order("plan_date").order("id")), sb.from("drip2_ana_notes").select("date,workers,hours,overtime").gte("date", from).lt("date", toEx)]);
+    const [ordRes, noteRes] = await Promise.all([fetchAllRows(() => sb.from("drip2_orders").select("p_code,qty,plan_date").eq("status", "완료").gte("plan_date", from).lt("plan_date", toEx).order("plan_date").order("id")), sb.from("drip2_ana_notes").select("date,workers,hours,overtime").gte("date", from).lt("date", toEx)]);
     if (req !== mcReqId.current) return; // 더 최근 조회가 이미 시작됨
     setMcLoading(false);
     if (ordRes.error) {
@@ -9869,7 +9870,7 @@ function App() {
     XLSX.writeFile(wb, "생산분석_" + anaFrom + "_" + anaTo + ".xlsx");
   };
 
-  // ── 월별비교 엑셀 다운로드 (월별요약 / 업체별 / 제품별 / 낱개 종류별 / 두 달 비교) ──
+  // ── 월별비교 엑셀 다운로드 (월별요약 / 제품별 / 낱개 종류별 / 두 달 비교) ──
   const exportMonthlyExcel = () => {
     if (!mcRows.length) return alert("조회된 생산 데이터가 없어요.");
     const wb = XLSX.utils.book_new();
@@ -9882,21 +9883,20 @@ function App() {
     });
     sumRows.push(["합계/평균", "", mcTot.days, mcTot.qty, mcTot.unit, "", Math.round(mcTot.dayAvgUnit), "", r1(mcTot.hours), r1(mcTot.avail), r1(mcTot.util), "", r1(mcTot.ot), mcTot.missing]);
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sumRows), "월별요약");
-    const pivot = (keys, label, get, nameOf) => {
-      const rows = [[label, ...(nameOf ? ["이름"] : []), ...mcMonths.map(mcYmLbl), "합계", "월평균"]];
+    const pivot = (keys, label, get, nameOf, stoppedOf) => {
+      const rows = [[label, ...(nameOf ? ["이름"] : []), ...mcMonths.map(mcYmLbl), "합계", "비율(%)", "월평균", "상태"]];
+      const colTot = mcMonths.map(m => keys.reduce((a, k) => a + get(mcM[m], k), 0));
+      const grand = colTot.reduce((a, v) => a + v, 0);
       keys.forEach(k => {
         const vals = mcMonths.map(m => get(mcM[m], k));
         const tot = vals.reduce((a, v) => a + v, 0);
-        rows.push([k, ...(nameOf ? [nameOf(k)] : []), ...vals, tot, Math.round(tot / (mcMonths.length || 1))]);
+        rows.push([k, ...(nameOf ? [nameOf(k)] : []), ...vals, tot, grand ? r1(tot / grand * 100) : "", Math.round(tot / (mcMonths.length || 1)), stoppedOf && stoppedOf(k) ? "사용중지" : ""]);
       });
-      const colTot = mcMonths.map(m => keys.reduce((a, k) => a + get(mcM[m], k), 0));
-      rows.push(["합계", ...(nameOf ? [""] : []), ...colTot, colTot.reduce((a, v) => a + v, 0), ""]);
+      rows.push(["합계", ...(nameOf ? [""] : []), ...colTot, grand, grand ? 100 : "", "", ""]);
       return XLSX.utils.aoa_to_sheet(rows);
     };
-    XLSX.utils.book_append_sheet(wb, pivot(mcChKeys, "업체", (M, k) => M.ch[k] ? M.ch[k].unit : 0), "업체별_낱개");
-    XLSX.utils.book_append_sheet(wb, pivot(mcChKeys, "업체", (M, k) => M.ch[k] ? M.ch[k].qty : 0), "업체별_완제품");
-    XLSX.utils.book_append_sheet(wb, pivot(mcProdKeys, "완제품코드", (M, k) => M.prod[k] ? M.prod[k].qty : 0, pName), "제품별_완제품");
-    XLSX.utils.book_append_sheet(wb, pivot(mcSKeys, "낱개코드", (M, k) => M.s[k] || 0, sName), "낱개종류별_사용량");
+    XLSX.utils.book_append_sheet(wb, pivot(mcOrder(mcProdKeys, mcProdTot, mcProdStopped), "완제품코드", (M, k) => M.prod[k] ? M.prod[k].qty : 0, pName, mcProdStopped), "제품별_완제품");
+    XLSX.utils.book_append_sheet(wb, pivot(mcOrder(mcSKeys, mcSTot, mcSStopped), "낱개코드", (M, k) => M.s[k] || 0, sName, mcSStopped), "낱개종류별_사용량");
     if (mcAB) {
       const {
         A,
@@ -9906,9 +9906,8 @@ function App() {
         lb = mcYmLbl(B);
       const rows = [["구분", "항목", la, lb, "증감", "증감률(%)"]];
       mcAbKpis.forEach(x => rows.push(["지표", x.label, r1(x.a), r1(x.b), x.a != null && x.b != null ? r1(x.b - x.a) : "", x.pp ? "" : r1(mcPct(x.a, x.b))]));
-      mcAbList("ch").forEach(x => rows.push(["업체(" + (mcMetric === "unit" ? "낱개" : "완제품") + ")", x.name, x.a, x.b, x.b - x.a, r1(mcPct(x.a, x.b))]));
-      mcAbList("prod").forEach(x => rows.push(["제품(" + (mcMetric === "unit" ? "낱개" : "완제품") + ")", x.name, x.a, x.b, x.b - x.a, r1(mcPct(x.a, x.b))]));
-      mcAbList("s").forEach(x => rows.push(["낱개 사용량", x.name, x.a, x.b, x.b - x.a, r1(mcPct(x.a, x.b))]));
+      mcAbList("prod").forEach(x => rows.push(["제품(" + (mcMetric === "unit" ? "낱개" : "완제품") + ")", x.name, x.a, x.b, x.b - x.a, x.a > 0 && !x.b && mcProdStopped(x.key) ? "사용중지" : r1(mcPct(x.a, x.b))]));
+      mcAbList("s").forEach(x => rows.push(["낱개 사용량", x.name, x.a, x.b, x.b - x.a, x.a > 0 && !x.b && mcSStopped(x.key) ? "사용중지" : r1(mcPct(x.a, x.b))]));
       XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), "두달비교");
     }
     XLSX.writeFile(wb, "월별비교_" + mcRange.from + "_" + mcRange.to + ".xlsx");
@@ -12143,8 +12142,6 @@ function App() {
   })();
   const mcStatus = m => m > mcCurYm ? "예정" : m === mcCurYm ? "진행 중" : "";
   const mcPct = (a, b) => a == null || b == null || !a ? null : (b - a) / a * 100;
-  // 분석은 출고업체 단위로만 집계 (대량납품은 납품업체명과 관계없이 "대량납품" 하나로 묶음)
-  const mcChKey = r => (r.channel || "미입력").trim() || "미입력";
   const mcNoteMap = {};
   mcNotes.forEach(n => {
     mcNoteMap[(n.date || "").slice(0, 10)] = n;
@@ -12157,7 +12154,6 @@ function App() {
       qty: 0,
       unit: 0,
       hours: 0,
-      ch: {},
       prod: {},
       s: {}
     };
@@ -12168,19 +12164,12 @@ function App() {
     if (!M) return;
     const q = r.qty || 0,
       u = q * mcUnitsOf(r.p_code),
-      k = mcChKey(r),
       hr = secToHour(q * (mcSpeed[r.p_code] || 0));
     M.days.add(d);
     M.qty += q;
     M.unit += u;
     M.hours += hr;
     M.dayHours[d] = (M.dayHours[d] || 0) + hr;
-    const C = M.ch[k] || (M.ch[k] = {
-      qty: 0,
-      unit: 0
-    });
-    C.qty += q;
-    C.unit += u;
     const P = M.prod[r.p_code] || (M.prod[r.p_code] = {
       qty: 0,
       unit: 0
@@ -12259,18 +12248,6 @@ function App() {
     }));
     return tot;
   };
-  const mcChTot = mcSumBy("ch", mcPick);
-  const mcChKeys = Object.keys(mcChTot).sort((a, b) => mcChTot[b] - mcChTot[a]);
-  const mcChColor = {};
-  {
-    const used = new Set();
-    mcChKeys.forEach((k, i) => {
-      let c = channels.find(x => x.name === k)?.color;
-      if (!c || used.has(c)) c = COLORS.find(x => !used.has(x)) || COLORS[i % COLORS.length];
-      used.add(c);
-      mcChColor[k] = c;
-    });
-  }
   const mcProdTot = mcSumBy("prod", mcPick);
   const mcProdKeys = Object.keys(mcProdTot).sort((a, b) => mcProdTot[b] - mcProdTot[a]);
   const mcSTot = mcSumBy("s", v => v);
@@ -12293,8 +12270,23 @@ function App() {
   const mcFull = mcPast.filter(m => m < mcCurYm).length ? mcPast.filter(m => m < mcCurYm) : mcPast;
   const mcDone = mcPast.filter(m => m < mcCurYm);
   const mcCmpPair = mcDone.length >= 2 ? mcDone.slice(-2) : mcPast.length >= 2 ? mcPast.slice(-2) : null;
+  // ── 사용중지 판단 ──
+  //  다 끝난 마지막 달에 생산(사용)이 0이고 이번 달에도 없으면 "사용중지"로 봄 → 감소(▼100%)로 세지 않음
+  //  제품은 단위(낱개/완제품) 선택과 관계없이 완제품 수량으로 판단 (BOM 미등록 제품이 낱개 기준 0으로 잘못 잡히는 것 방지)
+  const mcLastDone = mcDone.length ? mcDone[mcDone.length - 1] : null;
+  const mcIsStopped = get => {
+    if (!mcLastDone || get(mcLastDone) > 0) return false;
+    if (mcPast.includes(mcCurYm) && get(mcCurYm) > 0) return false;
+    return mcPast.some(m => get(m) > 0);
+  };
+  const mcProdStopped = k => mcIsStopped(m => mcM[m].prod[k] ? mcM[m].prod[k].qty : 0);
+  const mcSStopped = k => mcIsStopped(m => mcM[m].s[k] || 0);
+  // 표 순서: 사용 중 항목(많은 순) → 사용중지 항목. 기간 내내 0인 행은 제외
+  const mcOrder = (keys, tot, stopped) => {
+    const nz = keys.filter(k => tot[k] > 0);
+    return [...nz.filter(k => !stopped(k)), ...nz.filter(k => stopped(k))];
+  };
   const mcSStock = code => stock.filter(x => x.s_code === code && !x.is_pending).reduce((a, x) => a + (x.qty || 0), 0);
-  const mcSPend = code => stock.filter(x => x.s_code === code && x.is_pending).reduce((a, x) => a + (x.qty || 0), 0);
   // ── 두 달 비교: 기준 월(A) vs 비교 월(B) — 기본은 가장 최근 달 vs 그 전 달 ──
   const mcAB = (() => {
     if (mcPast.length < 2) return null;
@@ -12371,18 +12363,52 @@ function App() {
       digits: 1
     }];
   })() : [];
-  const mcAbList = kind => {
-    if (!mcAB) return [];
-    const MA = mcM[mcAB.A][kind],
-      MB = mcM[mcAB.B][kind];
+  // 두 달(A→B) 항목별 비교 목록
+  const mcPairList = (kind, A, B) => {
+    if (!A || !B || !mcM[A] || !mcM[B]) return [];
+    const MA = mcM[A][kind],
+      MB = mcM[B][kind];
     const get = kind === "s" ? v => v || 0 : mcPick;
-    const nameOf = kind === "prod" ? k => pName(k) : kind === "s" ? k => sName(k) : k => k;
+    const nameOf = kind === "prod" ? k => pName(k) : k => sName(k);
     return [...new Set([...Object.keys(MA), ...Object.keys(MB)])].map(k => ({
       key: k,
       name: nameOf(k),
       a: get(MA[k]),
       b: get(MB[k])
     })).filter(x => x.a || x.b).sort((x, y) => Math.abs(y.b - y.a) - Math.abs(x.b - x.a) || y.b - x.b);
+  };
+  const mcAbList = kind => mcAB ? mcPairList(kind, mcAB.A, mcAB.B) : [];
+  // ── 항목별 최고·최저 월 + 최근 연속 증감 (다 끝난 달 기준) ──
+  const mcSeriesStat = get => {
+    const ms = mcFull;
+    if (!ms.length) return null;
+    const vals = ms.map(m => get(mcM[m]));
+    if (!vals.some(v => v)) return null; // 기간 내내 실적 0이면 최고·최저·추세 의미 없음
+    let hi = 0,
+      lo = 0;
+    vals.forEach((v, i) => {
+      if (v > vals[hi]) hi = i;
+      if (v < vals[lo]) lo = i;
+    });
+    let dir = 0,
+      n = 0;
+    for (let i = vals.length - 1; i > 0; i--) {
+      const sg = Math.sign(vals[i] - vals[i - 1]);
+      if (i === vals.length - 1) {
+        dir = sg;
+        if (!sg) break;
+        n = 1;
+      } else if (sg === dir) n++;else break;
+    }
+    return {
+      hiM: ms[hi],
+      hiV: vals[hi],
+      loM: ms[lo],
+      loV: vals[lo],
+      dir,
+      n,
+      single: ms.length < 2
+    };
   };
 
   // ── 월별비교 화면 ──
@@ -12685,7 +12711,7 @@ function App() {
     })();
 
     // ── 세부탭 + 기준(낱개/완제품) ──
-    const views = [["overview", "📊 월별 요약"], ["channel", "🏢 업체별"], ["product", "📦 제품별"], ["single", "🧩 낱개 종류별"], ["ab", "⚖️ 두 달 비교"]];
+    const views = [["overview", "📊 월별 요약"], ["product", "📦 제품별"], ["single", "🧩 낱개 종류별"], ["ab", "⚖️ 두 달 비교"]];
     const viewTabs = E("div", {
       style: {
         display: "flex",
@@ -12730,7 +12756,7 @@ function App() {
         color: "#8a9a88",
         marginLeft: 4
       }
-    }, mcView === "overview" ? "(월별 그래프·업체 비중에 적용)" : "(낱개 = 완제품 수량 × BOM 낱개 구성수)"));
+    }, mcView === "overview" ? "(월별 그래프에 적용)" : "(낱개 = 완제품 수량 × BOM 낱개 구성수)"));
     const warnBox = (t, key) => E("div", {
       key,
       style: {
@@ -12753,14 +12779,142 @@ function App() {
       }
     }, msg);
 
+    // 두 달 비교 — 비교 월 선택 바
+    const pairBar = () => {
+      if (!mcAB) return null;
+      const {
+        A,
+        B
+      } = mcAB;
+      const mSel = (val, onChange) => E("select", {
+        value: val,
+        onChange: e => onChange(e.target.value),
+        style: {
+          ...sel,
+          width: 150
+        }
+      }, [...mcPast].reverse().map(m => E("option", {
+        key: m,
+        value: m,
+        style: {
+          background: "#3a3a38",
+          color: "#e8f0e0"
+        }
+      }, mcYmLbl(m) + (mcStatus(m) ? " (" + mcStatus(m) + ")" : ""))));
+      return E("div", {
+        style: {
+          display: "flex",
+          gap: 10,
+          alignItems: "center",
+          flexWrap: "wrap",
+          background: "rgba(255,255,255,.05)",
+          border: "1px solid #7a8a7044",
+          borderRadius: 10,
+          padding: "10px 16px",
+          marginBottom: 16
+        }
+      }, E("span", {
+        style: {
+          color: "#c8ddb8",
+          fontWeight: 700,
+          fontSize: 13
+        }
+      }, "기준 월"), mSel(A, v => {
+        setMcA(v);
+        setMcB(B);
+      }), E("span", {
+        style: {
+          color: "#f5c97a",
+          fontWeight: 700
+        }
+      }, "→"), E("span", {
+        style: {
+          color: "#c8ddb8",
+          fontWeight: 700,
+          fontSize: 13
+        }
+      }, "비교 월"), mSel(B, v => {
+        setMcB(v);
+        setMcA(A);
+      }), lastTwo && pill("recent", A === lastTwo[0] && B === lastTwo[1], () => {
+        setMcA(lastTwo[0]);
+        setMcB(lastTwo[1]);
+      }, "최근 두 달"), (() => {
+        const yA = mcYmAdd(B, -12);
+        return mcPast.includes(yA) ? pill("yoy", A === yA, () => {
+          setMcA(yA);
+          setMcB(B);
+        }, "작년 같은 달") : null;
+      })(), E("button", {
+        onClick: () => {
+          setMcA(B);
+          setMcB(A);
+        },
+        style: {
+          padding: "4px 12px",
+          borderRadius: 20,
+          border: "1px solid #7a8a7044",
+          cursor: "pointer",
+          fontFamily: "inherit",
+          fontSize: 12,
+          background: "rgba(255,255,255,.06)",
+          color: "#c8c8b8",
+          marginLeft: "auto"
+        }
+      }, "⇄ 서로 바꾸기"));
+    };
+    const stopBadge = E("span", {
+      style: {
+        marginLeft: 8,
+        fontSize: 10,
+        padding: "1px 7px",
+        borderRadius: 10,
+        border: "1px solid #c8a0e066",
+        background: "rgba(200,160,224,.12)",
+        color: "#c8a0e0",
+        fontWeight: 700
+      }
+    }, "⛔ 사용중지");
+    const stopCell = key => tdR(E("span", {
+      style: {
+        color: "#c8a0e0",
+        fontWeight: 700
+      }
+    }, "사용중지"), null, key);
+    const stopRowStyle = {
+      opacity: .5
+    };
+    const stopNote = (n, verb) => n ? note("※ ⛔ 사용중지 " + n + "개 — " + (mcLastDone ? mcYmLbl(mcLastDone) : "마지막 달") + "에 " + verb + "이 없고 이번 달에도 없는 항목이에요. 감소로 세지 않고 표 아래쪽에 흐리게 따로 표시했어요.", "stopnote") : null;
+    const fullLbl = mcFull.length ? mcYmLbl(mcFull[0]) + (mcFull.length > 1 ? " ~ " + mcYmLbl(mcFull[mcFull.length - 1]) : "") : "-";
     let body = null;
     if (mcLoading && !mcRows.length) body = empty("불러오는 중...");else if (!mcPast.length) body = empty("조회 기간에 지난 달·이번 달이 없어요. 기간을 다시 선택해주세요.");else if (mcView === "overview") {
-      // ══ 월별 요약 ══
-      const B = mcCmpPair ? mcCmpPair[1] : mcPast[mcPast.length - 1],
-        A = mcCmpPair ? mcCmpPair[0] : null;
-      const MB = mcM[B],
-        MA = A ? mcM[A] : null;
-      const vs = (el, extra) => E(React.Fragment, null, extra || null, A ? E(React.Fragment, null, mcYmLbl(A) + " 대비 ", el) : "비교할 이전 달 없음");
+      // ══ 월별 요약 — 조회 기간 전체를 한 번에 ══
+      const pt = (() => {
+        const t = {
+          days: 0,
+          qty: 0,
+          unit: 0,
+          avail: 0,
+          inHours: 0
+        };
+        mcPast.forEach(m => {
+          const M = mcM[m];
+          t.days += M.days.size;
+          t.qty += M.qty;
+          t.unit += M.unit;
+          t.avail += M.avail;
+          t.inHours += M.inHours;
+        });
+        t.util = t.avail > 0 ? t.inHours / t.avail * 100 : null;
+        return t;
+      })();
+      const fullN = mcFull.length || 1;
+      const fullUnit = mcFull.reduce((a, m) => a + mcM[m].unit, 0),
+        fullQty = mcFull.reduce((a, m) => a + mcM[m].qty, 0);
+      const st = mcSeriesStat(M => M.unit);
+      const f0 = mcFull[0],
+        f1 = mcFull[mcFull.length - 1];
+      const periodLbl = mcYmLbl(mcPast[0]) + (mcPast.length > 1 ? " ~ " + mcYmLbl(mcPast[mcPast.length - 1]) : "") + " · " + mcPast.length + "개월";
       const kpis = E("div", {
         style: {
           display: "flex",
@@ -12770,55 +12924,70 @@ function App() {
         }
       }, E(KpiCard, {
         icon: "📦",
-        label: mcYmLbl(B) + (mcStatus(B) ? " (" + mcStatus(B) + ")" : "") + " 낱개 생산",
-        value: fmt(MB.unit) + "개",
-        sub: vs(MA ? dPct(MA.unit, MB.unit) : null),
+        label: "기간 낱개 생산 (" + mcPast.length + "개월)",
+        value: fmt(pt.unit) + "개",
+        sub: "월평균 " + fmt(fullUnit / fullN) + "개",
         color: "#4db6ac"
       }), E(KpiCard, {
         icon: "🎁",
-        label: mcYmLbl(B) + " 완제품 생산",
-        value: fmt(MB.qty) + "개",
-        sub: vs(MA ? dPct(MA.qty, MB.qty) : null)
+        label: "기간 완제품 생산 (" + mcPast.length + "개월)",
+        value: fmt(pt.qty) + "개",
+        sub: "월평균 " + fmt(fullQty / fullN) + "개"
       }), E(KpiCard, {
         icon: "📅",
-        label: mcYmLbl(B) + " 생산일 평균 낱개",
-        value: fmt(MB.dayAvgUnit) + "개",
-        sub: vs(MA ? dPct(MA.dayAvgUnit, MB.dayAvgUnit) : null, MB.days.size + "일 생산 · "),
+        label: "생산일 평균 낱개",
+        value: fmt(pt.days ? pt.unit / pt.days : 0) + "개",
+        sub: "총 " + pt.days + "일 생산",
         color: "#6fcf97"
       }), E(KpiCard, {
         icon: "⚙️",
-        label: mcYmLbl(B) + " 가동률",
-        value: MB.util != null ? MB.util.toFixed(1) + "%" : "-",
-        sub: MB.util == null ? "인원 입력된 생산일이 없어요" : vs(MA ? dPp(MA.util, MB.util) : null),
-        color: MB.util == null ? "#8a9a88" : rateColor(MB.util)
-      }), mcPast.includes(mcCurYm) && mcCurYm !== B && (() => {
-        const MC = mcM[mcCurYm];
-        return E(KpiCard, {
-          icon: "⏳",
-          label: mcYmLbl(mcCurYm) + " 진행 중 (현재까지)",
-          value: fmt(MC.unit) + "개",
-          sub: E(React.Fragment, null, MC.days.size + "일 생산 · 일평균 " + fmt(MC.dayAvgUnit) + "개", E("br"), mcYmLbl(B) + " 일평균 대비 ", MC.days.size ? dPct(MB.dayAvgUnit, MC.dayAvgUnit) : "-"),
-          color: "#f5c97a"
-        });
-      })());
-      const chart = section("📊", "월별 생산량 (" + metricLbl + " · 업체별 누적)", E(ChartLegend, {
-        items: mcChKeys.map(k => ({
-          label: k,
-          color: mcChColor[k]
-        }))
+        label: "기간 가동률",
+        value: pt.util != null ? pt.util.toFixed(1) + "%" : "-",
+        sub: pt.util == null ? "인원 입력된 생산일이 없어요" : "인원 입력된 생산일 기준",
+        color: pt.util == null ? "#8a9a88" : rateColor(pt.util)
+      }), E(KpiCard, {
+        icon: "🏆",
+        label: "최고 / 최저 월 (낱개)",
+        value: st ? mcYmLbl(st.hiM) : "-",
+        sub: st ? E(React.Fragment, null, "최고 " + fmt(st.hiV) + "개", E("br"), "최저 " + mcYmLbl(st.loM) + " " + fmt(st.loV) + "개") : "-",
+        color: "#f5c97a"
+      }), E(KpiCard, {
+        icon: "📈",
+        label: "기간 흐름 (낱개)",
+        value: mcFull.length >= 2 ? E("span", null, dPct(mcM[f0].unit, mcM[f1].unit)) : "-",
+        sub: mcFull.length >= 2 ? E(React.Fragment, null, mcYmLbl(f0) + " → " + mcYmLbl(f1), E("br"), st && !st.single && st.dir !== 0 ? (st.dir > 0 ? "▲ " : "▼ ") + (st.n >= 2 ? st.n + "개월 연속 " : "최근 ") + (st.dir > 0 ? "증가" : "감소") : "최근 보합") : "다 끝난 달이 2개월 이상 필요해요",
+        color: "#a8b8a0"
+      }));
+      const pKeys = mcProdKeys.filter(k => mcProdTot[k] > 0); // 기간 내 0인 제품은 그래프에서 제외
+      const pTop = pKeys.slice(0, 8),
+        pRest = pKeys.slice(8);
+      const chart = section("📊", "월별 생산량 (" + metricLbl + " · 제품별 누적)", E(ChartLegend, {
+        items: [...pTop.map(k => ({
+          label: pName(k),
+          color: mcLineColor[k]
+        })), ...(pRest.length ? [{
+          label: "기타 " + pRest.length + "종",
+          color: "#5a6a5a"
+        }] : [])]
       }), E(StackedBarChart, {
         data: mcPast.map(m => ({
           label: mcYmLbl(m),
           sub: mcM[m].days.size + "일" + (m === mcCurYm ? " · 진행" : ""),
-          segs: mcChKeys.map(k => ({
+          segs: [...pTop.map(k => ({
             key: k,
-            name: k,
-            value: mcPick(mcM[m].ch[k]),
-            color: mcChColor[k]
-          }))
+            name: pName(k),
+            value: mcPick(mcM[m].prod[k]),
+            color: mcLineColor[k]
+          })), ...(pRest.length ? [{
+            key: "etc",
+            name: "기타 " + pRest.length + "종",
+            value: pRest.reduce((a, k) => a + mcPick(mcM[m].prod[k]), 0),
+            color: "#5a6a5a"
+          }] : [])]
         })),
         unit: "개",
-        height: 260
+        height: 260,
+        hint: "제품별"
       }));
       const withDays = mcPast.filter(m => mcM[m].days.size > 0);
       const trends = E("div", {
@@ -12946,64 +13115,63 @@ function App() {
         style: {
           marginBottom: 24
         }
-      }, curPartialNote), chart, trends, sumTable);
-    } else if (mcView === "channel" || mcView === "product") {
-      // ══ 업체별 / 제품별 — 행: 업체(제품), 열: 월 ══
-      const isCh = mcView === "channel";
-      const kind = isCh ? "ch" : "prod";
-      const keys = isCh ? mcChKeys : mcProdKeys;
-      const totMap = isCh ? mcChTot : mcProdTot;
-      const grand = keys.reduce((a, k) => a + totMap[k], 0);
-      const cellMax = Math.max(1, ...keys.flatMap(k => mcPast.map(m => mcPick(mcM[m][kind][k]))));
-      const top = keys.slice(0, isCh ? 8 : 6);
-      const colorOf = k => isCh ? mcChColor[k] : mcLineColor[k];
+      }, note("※ " + periodLbl + " 합계예요. 월평균·최고/최저 월·기간 흐름은 다 끝난 달" + (mcFull.length ? "(" + fullLbl + ")" : "") + " 기준이에요.")), chart, trends, sumTable);
+    } else if (mcView === "product") {
+      // ══ 제품별 — 행: 제품, 열: 월 (사용 중 → 사용중지 순) ══
+      const keys = mcOrder(mcProdKeys, mcProdTot, mcProdStopped);
+      const stopN = keys.filter(mcProdStopped).length;
+      const grand = keys.reduce((a, k) => a + mcProdTot[k], 0);
+      const cellMax = Math.max(1, ...keys.flatMap(k => mcPast.map(m => mcPick(mcM[m].prod[k]))));
+      const top = keys.filter(k => !mcProdStopped(k)).slice(0, 6);
       const trend = E(MultiTrendSvgChart, {
         data: mcPast.map(m => {
           const o = {
             label: mcYmLbl(m)
           };
           top.forEach(k => {
-            o[k] = mcPick(mcM[m][kind][k]);
+            o[k] = mcPick(mcM[m].prod[k]);
           });
           return o;
         }),
         series: top.map(k => ({
           key: k,
-          label: isCh ? k : pName(k),
-          color: colorOf(k)
+          label: pName(k),
+          color: mcLineColor[k]
         })),
         height: 220
       });
       const rows = keys.map(k => {
-        const tot = mcPast.reduce((a, m) => a + mcPick(mcM[m][kind][k]), 0);
-        const lastV = lastTwo ? mcPick(mcM[lastTwo[1]][kind][k]) : 0,
-          prevV = lastTwo ? mcPick(mcM[lastTwo[0]][kind][k]) : 0;
+        const tot = mcPast.reduce((a, m) => a + mcPick(mcM[m].prod[k]), 0);
+        const lastV = lastTwo ? mcPick(mcM[lastTwo[1]].prod[k]) : 0,
+          prevV = lastTwo ? mcPick(mcM[lastTwo[0]].prod[k]) : 0;
+        const stopped = mcProdStopped(k);
         return E("tr", {
-          key: k
+          key: k,
+          style: stopped ? stopRowStyle : null
         }, tdL(E(React.Fragment, null, E("span", {
           style: {
             display: "inline-block",
             width: 10,
             height: 10,
             borderRadius: 3,
-            background: colorOf(k),
+            background: mcLineColor[k],
             marginRight: 6
           }
-        }), isCh ? k : pName(k), !isCh && E("span", {
+        }), pName(k), E("span", {
           style: {
             fontSize: 11,
             color: "#8a9a88",
             marginLeft: 6
           }
-        }, k))), ...mcPast.map(m => {
-          const v = mcPick(mcM[m][kind][k]);
+        }, k), stopped && stopBadge)), ...mcPast.map(m => {
+          const v = mcPick(mcM[m].prod[k]);
           return tdR(v ? fmt(v) : "-", heat(v, cellMax, "77,182,172"), m);
         }), tdR(fmt(tot), {
           fontWeight: 700,
           color: "#f5c97a"
-        }, "t"), tdR(grand ? (tot / grand * 100).toFixed(1) + "%" : "-", null, "r"), tdR(fmt(tot / (mcPast.length || 1)), null, "a"), tdR(lastTwo ? dPct(prevV, lastV) : "-", null, "d"));
+        }, "t"), tdR(grand ? (tot / grand * 100).toFixed(1) + "%" : "-", null, "r"), tdR(fmt(tot / (mcPast.length || 1)), null, "a"), stopped ? stopCell("d") : tdR(lastTwo ? dPct(prevV, lastV) : "-", null, "d"));
       });
-      const colTot = mcPast.map(m => keys.reduce((a, k) => a + mcPick(mcM[m][kind][k]), 0));
+      const colTot = mcPast.map(m => keys.reduce((a, k) => a + mcPick(mcM[m].prod[k]), 0));
       const foot = keys.length > 0 && footRow([tdL("합계", {
         fontWeight: 800,
         color: "#f5c97a"
@@ -13013,15 +13181,17 @@ function App() {
         fontWeight: 800,
         color: "#f5c97a"
       }, "t"), tdR("100%", null, "r"), tdR(fmt(grand / (mcPast.length || 1)), null, "a"), tdR(lastTwo ? dPct(colTot[colTot.length - 2], colTot[colTot.length - 1]) : "-", null, "d")]);
-      body = E(React.Fragment, null, noBomWarn, section("📈", (isCh ? "업체별" : "제품별 (상위 " + top.length + "개)") + " 월별 추이 (" + metricLbl + ")", trend), section(isCh ? "🏢" : "📦", (isCh ? "업체별" : "제품별") + " 월별 " + metricLbl + " 생산량", table([{
-        label: isCh ? "업체" : "제품",
+      body = E(React.Fragment, null, noBomWarn, section("📈", "제품별 (상위 " + top.length + "개) 월별 추이 (" + metricLbl + ")", trend), section("📦", "제품별 월별 " + metricLbl + " 생산량", table([{
+        label: "제품",
         left: true
       }, ...mcPast.map(monthHead), {
         label: "기간 합계",
         color: "#f5c97a"
-      }, "비율", "월평균", lastTwo ? mcYmLbl(lastTwo[1]) + " 전월대비" : "전월대비"], keys.length ? rows : emptyRow(mcPast.length + 5), foot), note("※ 셀 색이 진할수록 많이 생산한 달이에요. 월평균 = 기간 합계 ÷ 조회 개월 수(이번 달 포함)."), curPartialNote));
+      }, "비율", "월평균", lastTwo ? mcYmLbl(lastTwo[1]) + " 전월대비" : "전월대비"], keys.length ? rows : emptyRow(mcPast.length + 5), foot), note("※ 셀 색이 진할수록 많이 생산한 달이에요. 월평균 = 기간 합계 ÷ 조회 개월 수(이번 달 포함)."), stopNote(stopN, "생산"), curPartialNote));
     } else if (mcView === "single") {
-      // ══ 낱개 종류별 사용량 ══
+      // ══ 낱개 종류별 사용량 (표는 사용 중 → 사용중지 순) ══
+      const sKeys = mcOrder(mcSKeys, mcSTot, mcSStopped);
+      const stopN = sKeys.filter(mcSStopped).length;
       const top = mcSKeys.slice(0, 10),
         rest = mcSKeys.slice(10);
       const chart = E(React.Fragment, null, E(ChartLegend, {
@@ -13049,17 +13219,20 @@ function App() {
           }] : [])]
         })),
         unit: "개",
-        height: 260
+        height: 260,
+        hint: "낱개 종류별"
       }));
       const cellMax = Math.max(1, ...mcSKeys.flatMap(k => mcPast.map(m => mcM[m].s[k] || 0)));
-      const rows = mcSKeys.map(k => {
+      const sGrand = sKeys.reduce((a, k) => a + mcSTot[k], 0); // 비율 분모: 조회 기간 전체 낱개 사용량
+      const rows = sKeys.map(k => {
+        const stopped = mcSStopped(k);
         const tot = mcPast.reduce((a, m) => a + (mcM[m].s[k] || 0), 0);
         const avg = mcFull.reduce((a, m) => a + (mcM[m].s[k] || 0), 0) / (mcFull.length || 1);
-        const st = mcSStock(k),
-          pd = mcSPend(k);
-        const cover = avg > 0 ? st / avg : null;
+        const st = mcSStock(k);
+        const cover = avg > 0 && !stopped ? st / avg : null;
         return E("tr", {
-          key: k
+          key: k,
+          style: stopped ? stopRowStyle : null
         }, tdL(E(React.Fragment, null, E("span", {
           style: {
             display: "inline-block",
@@ -13075,17 +13248,15 @@ function App() {
             color: "#8a9a88",
             marginLeft: 6
           }
-        }, k))), ...mcPast.map(m => {
+        }, k), stopped && stopBadge)), ...mcPast.map(m => {
           const v = mcM[m].s[k] || 0;
           return tdR(v ? fmt(v) : "-", heat(v, cellMax, "77,182,172"), m);
         }), tdR(fmt(tot), {
           fontWeight: 700,
           color: "#f5c97a"
-        }, "t"), tdR(fmt(avg), {
+        }, "t"), tdR(sGrand ? (tot / sGrand * 100).toFixed(1) + "%" : "-", null, "r"), tdR(fmt(avg), {
           fontWeight: 700
-        }, "a"), tdR(lastTwo ? dPct(mcM[lastTwo[0]].s[k] || 0, mcM[lastTwo[1]].s[k] || 0) : "-", null, "d"), tdR(fmt(st), null, "s"), tdR(pd ? fmt(pd) : "-", {
-          color: pd ? "#8ac8f0" : dim
-        }, "p"), tdR(cover == null ? "-" : cover.toFixed(1) + "개월", {
+        }, "a"), stopped ? stopCell("d") : tdR(lastTwo ? dPct(mcM[lastTwo[0]].s[k] || 0, mcM[lastTwo[1]].s[k] || 0) : "-", null, "d"), stopped ? stopCell("c") : tdR(cover == null ? "-" : cover.toFixed(1) + "개월", {
           fontWeight: 700,
           color: cover == null ? dim : cover < 1 ? down : cover < 2 ? "#f5c97a" : up
         }, "c"));
@@ -13099,16 +13270,16 @@ function App() {
       }, i)), tdR(fmt(colTot.reduce((a, v) => a + v, 0)), {
         fontWeight: 800,
         color: "#f5c97a"
-      }, "t"), tdR(fmt(mcFull.reduce((a, m) => a + mcSKeys.reduce((x, k) => x + (mcM[m].s[k] || 0), 0), 0) / (mcFull.length || 1)), {
+      }, "t"), tdR("100%", null, "r"), tdR(fmt(mcFull.reduce((a, m) => a + mcSKeys.reduce((x, k) => x + (mcM[m].s[k] || 0), 0), 0) / (mcFull.length || 1)), {
         fontWeight: 700
-      }, "a"), tdR("", null, "d"), tdR("", null, "s"), tdR("", null, "p"), tdR("", null, "c")]);
+      }, "a"), tdR("", null, "d"), tdR("", null, "c")]);
       body = E(React.Fragment, null, noBomWarn, section("🧩", "월별 낱개 종류별 사용량 (상위 10종 + 기타)", chart), section("📋", "낱개 종류별 월별 사용량 · 재고 소진 예상", table([{
         label: "낱개",
         left: true
       }, ...mcPast.map(monthHead), {
         label: "기간 합계",
         color: "#f5c97a"
-      }, "월평균", lastTwo ? mcYmLbl(lastTwo[1]) + " 전월대비" : "전월대비", "현재 재고", "입고예정", "재고 소진 예상"], mcSKeys.length ? rows : emptyRow(mcPast.length + 7), foot), note("※ 사용량 = 생산완료 수량 × BOM 구성 수량. 월평균은 다 끝난 달(" + (mcFull.length ? mcYmLbl(mcFull[0]) + (mcFull.length > 1 ? " ~ " + mcYmLbl(mcFull[mcFull.length - 1]) : "") : "-") + ", " + mcFull.length + "개월) 기준이에요. 재고 소진 예상 = 현재 재고 ÷ 월평균 사용량 (입고예정 제외)."), curPartialNote));
+      }, "비율", "월평균", lastTwo ? mcYmLbl(lastTwo[1]) + " 전월대비" : "전월대비", "재고 소진 예상"], sKeys.length ? rows : emptyRow(mcPast.length + 6), foot), note("※ 사용량 = 생산완료 수량 × BOM 구성 수량. 월평균은 다 끝난 달(" + (mcFull.length ? mcYmLbl(mcFull[0]) + (mcFull.length > 1 ? " ~ " + mcYmLbl(mcFull[mcFull.length - 1]) : "") : "-") + ", " + mcFull.length + "개월) 기준이에요. 비율 = 조회 기간 전체 낱개 사용량 중 차지하는 비중. 재고 소진 예상 = 현재 재고 ÷ 월평균 사용량 (입고예정 제외)."), stopNote(stopN, "사용"), curPartialNote));
     } else if (mcView === "ab") {
       // ══ 두 달 비교 ══
       if (!mcAB) body = empty("두 달을 비교하려면 조회 기간을 2개월 이상으로 넓혀주세요.");else {
@@ -13116,82 +13287,7 @@ function App() {
           A,
           B
         } = mcAB;
-        const mSel = (val, onChange) => E("select", {
-          value: val,
-          onChange: e => onChange(e.target.value),
-          style: {
-            ...sel,
-            width: 150
-          }
-        }, [...mcPast].reverse().map(m => E("option", {
-          key: m,
-          value: m,
-          style: {
-            background: "#3a3a38",
-            color: "#e8f0e0"
-          }
-        }, mcYmLbl(m) + (mcStatus(m) ? " (" + mcStatus(m) + ")" : ""))));
-        const pickBar = E("div", {
-          style: {
-            display: "flex",
-            gap: 10,
-            alignItems: "center",
-            flexWrap: "wrap",
-            background: "rgba(255,255,255,.05)",
-            border: "1px solid #7a8a7044",
-            borderRadius: 10,
-            padding: "10px 16px",
-            marginBottom: 16
-          }
-        }, E("span", {
-          style: {
-            color: "#c8ddb8",
-            fontWeight: 700,
-            fontSize: 13
-          }
-        }, "기준 월"), mSel(A, v => {
-          setMcA(v);
-          setMcB(B);
-        }), E("span", {
-          style: {
-            color: "#f5c97a",
-            fontWeight: 700
-          }
-        }, "→"), E("span", {
-          style: {
-            color: "#c8ddb8",
-            fontWeight: 700,
-            fontSize: 13
-          }
-        }, "비교 월"), mSel(B, v => {
-          setMcB(v);
-          setMcA(A);
-        }), lastTwo && pill("recent", A === lastTwo[0] && B === lastTwo[1], () => {
-          setMcA(lastTwo[0]);
-          setMcB(lastTwo[1]);
-        }, "최근 두 달"), (() => {
-          const yA = mcYmAdd(B, -12);
-          return mcPast.includes(yA) ? pill("yoy", A === yA, () => {
-            setMcA(yA);
-            setMcB(B);
-          }, "작년 같은 달") : null;
-        })(), E("button", {
-          onClick: () => {
-            setMcA(B);
-            setMcB(A);
-          },
-          style: {
-            padding: "4px 12px",
-            borderRadius: 20,
-            border: "1px solid #7a8a7044",
-            cursor: "pointer",
-            fontFamily: "inherit",
-            fontSize: 12,
-            background: "rgba(255,255,255,.06)",
-            color: "#c8c8b8",
-            marginLeft: "auto"
-          }
-        }, "⇄ 서로 바꾸기"));
+        const pickBar = pairBar();
         const la = mcYmLbl(A),
           lb = mcYmLbl(B);
         const kpiRows = mcAbKpis.map(x => E("tr", {
@@ -13215,24 +13311,15 @@ function App() {
             left: true
           }, la, lb, "증감", "증감률", lb + " 비중"], list.length ? list.map(x => E("tr", {
             key: x.key
-          }, tdL(E(React.Fragment, null, kind === "ch" && E("span", {
-            style: {
-              display: "inline-block",
-              width: 10,
-              height: 10,
-              borderRadius: 3,
-              background: mcChColor[x.key] || "#5a6a5a",
-              marginRight: 6
-            }
-          }), x.name, kind !== "ch" && E("span", {
+          }, tdL(E(React.Fragment, null, x.name, E("span", {
             style: {
               fontSize: 11,
               color: "#8a9a88",
               marginLeft: 6
             }
-          }, x.key))), tdR(x.a ? fmt(x.a) : "-"), tdR(x.b ? fmt(x.b) : "-", {
+          }, x.key), (kind === "s" ? mcSStopped(x.key) : mcProdStopped(x.key)) && stopBadge)), tdR(x.a ? fmt(x.a) : "-"), tdR(x.b ? fmt(x.b) : "-", {
             fontWeight: 700
-          }), tdR(dNum(x.a, x.b)), tdR(dPct(x.a, x.b)), tdR(sbb ? (x.b / sbb * 100).toFixed(1) + "%" : "-"))) : emptyRow(6), list.length > 0 && footRow([tdL("합계", {
+          }), tdR(dNum(x.a, x.b)), x.a > 0 && !x.b && (kind === "s" ? mcSStopped(x.key) : mcProdStopped(x.key)) ? stopCell() : tdR(dPct(x.a, x.b)), tdR(sbb ? (x.b / sbb * 100).toFixed(1) + "%" : "-"))) : emptyRow(6), list.length > 0 && footRow([tdL("합계", {
             fontWeight: 800,
             color: "#f5c97a"
           }, 0), tdR(fmt(sa), {
@@ -13245,7 +13332,7 @@ function App() {
         body = E(React.Fragment, null, pickBar, A === B && warnBox("⚠️ 기준 월과 비교 월이 같아요. 다른 달을 선택해주세요.", "same"), noBomWarn, section("⚖️", la + " → " + lb + " 주요 지표", table([{
           label: "지표",
           left: true
-        }, la + (mcStatus(A) ? " (" + mcStatus(A) + ")" : ""), lb + (mcStatus(B) ? " (" + mcStatus(B) + ")" : ""), "증감", "증감률"], kpiRows), (A === mcCurYm || B === mcCurYm) ? curPartialNote : null), listTable("ch", "업체별 비교 (" + metricLbl + ") — 변화 큰 순", "🏢", "업체"), listTable("prod", "제품별 비교 (" + metricLbl + ") — 변화 큰 순", "📦", "제품"), listTable("s", "낱개 종류별 사용량 비교 — 변화 큰 순", "🧩", "낱개"));
+        }, la + (mcStatus(A) ? " (" + mcStatus(A) + ")" : ""), lb + (mcStatus(B) ? " (" + mcStatus(B) + ")" : ""), "증감", "증감률"], kpiRows), (A === mcCurYm || B === mcCurYm) ? curPartialNote : null), listTable("prod", "제품별 비교 (" + metricLbl + ") — 변화 큰 순", "📦", "제품"), listTable("s", "낱개 종류별 사용량 비교 — 변화 큰 순", "🧩", "낱개"));
       }
     }
     return E("div", null, header, rangePanel, viewTabs, metricBar, body);
