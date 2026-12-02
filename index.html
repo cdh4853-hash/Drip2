@@ -8931,7 +8931,7 @@ function App() {
   const [tab, setTab] = useState(() => {
     try {
       const t = localStorage.getItem("drip2_tab") || "전광판";
-      return t === "라인별생산량" || t === "분석2" ? "월별비교" : t;
+      return t === "라인별생산량" ? "분석2" : t;
     } catch {
       return "전광판";
     }
@@ -8942,6 +8942,7 @@ function App() {
         setAnaRows([]);
         setAnaNoteMap({});
       }
+      if (tab === "분석2") setA2Rows([]);
       if (tab === "월별비교") {
         setMcRows([]);
         setMcNotes([]);
@@ -9080,6 +9081,54 @@ function App() {
   const [viewDate, setViewDate] = useState(today()); // 조회 날짜
   const [orderTab, setOrderTab] = useState("생산계획"); // 생산계획/생산확정/완료 탭
   const [doneLineFilter, setDoneLineFilter] = useState("미처리"); // 완료 탭 라인 필터: 전체/A/B/미입력 — 기본값은 ERP 미입력건
+  // ── 분석2 (요일별 생산량 / 업체별 낱개) ──
+  const a2Metric = "unit"; // 분석2는 낱개 기준만 사용
+  const [a2Mode, setA2Mode] = useState("avg"); // avg: 생산일 평균 / sum: 합계
+  // 분석2 전용 기간 (분석 탭과 별개, 마지막 조회 기간 기억) — 기본: 최근 3개월
+  const [a2Range, setA2Range] = useState(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem("drip2_a2Range") || "null");
+      if (v && v.from && v.to) return v;
+    } catch {}
+    return {
+      from: addDays(today(), -90),
+      to: today()
+    };
+  });
+  const [a2Draft, setA2Draft] = useState(() => ({
+    ...a2Range
+  }));
+  const [a2Rows, setA2Rows] = useState([]);
+  // 분석2 세부탭: overview(요일·전체) / bych(업체별 추이) — 분석2에 들어올 때마다 항상 "요일·전체 현황"부터
+  const [a2View, setA2View] = useState("overview");
+  const [a2Gran, setA2Gran] = useState("week"); // 낱개 종류별: week / month / quarter
+  const [a2SelS, setA2SelS] = useState(""); // 낱개 종류별: 선택한 낱개 코드
+  const [a2SelCh, setA2SelCh] = useState("__all__"); // __all__ = 업체 전체 비교
+  useEffect(() => {
+    if (tab === "분석2") {
+      setA2View("overview");
+      setA2SelCh("__all__");
+    }
+  }, [tab]);
+  useEffect(() => {
+    try {
+      localStorage.removeItem("drip2_a2View");
+    } catch {}
+  }, []); // 이전 버전에서 저장된 값 정리
+  const [a2Loading, setA2Loading] = useState(false);
+  const applyA2Range = (from, to) => {
+    if (!from || !to) return alert("시작일과 종료일을 모두 선택해주세요.");
+    if (from > to) return alert("시작일이 종료일보다 늦어요.");
+    const r = {
+      from,
+      to
+    };
+    setA2Range(r);
+    setA2Draft(r);
+    try {
+      localStorage.setItem("drip2_a2Range", JSON.stringify(r));
+    } catch {}
+  };
   // ── 월별비교 (월 단위 생산 실적 비교) ──
   const mcYmAdd = (ym, n) => {
     const y = +ym.slice(0, 4),
@@ -9118,13 +9167,6 @@ function App() {
   useEffect(() => {
     if (tab === "월별비교") setMcView("overview");
   }, [tab]);
-  useEffect(() => {
-    try {
-      // 이전 분석2 탭에서 저장하던 값 정리
-      localStorage.removeItem("drip2_a2Range");
-      localStorage.removeItem("drip2_a2View");
-    } catch {}
-  }, []);
   const applyMcRange = (from, to) => {
     if (!from || !to) return alert("시작 월과 종료 월을 모두 선택해주세요.");
     if (from > to) return alert("시작 월이 종료 월보다 늦어요.");
@@ -9644,6 +9686,25 @@ function App() {
       from += PAGE;
     }
   };
+  // ── 분석2: 지정 기간 완료 데이터 ──
+  const loadAnalysis2 = async (from, to) => {
+    setA2Loading(true);
+    const q = cols => () => sb.from("drip2_orders").select(cols).eq("status", "완료").gte("plan_date", from).lte("plan_date", to).order("plan_date").order("id");
+    let {
+      data,
+      error
+    } = await fetchAllRows(q("p_code,channel,bulk_vendor,qty,plan_date"));
+    if (error && /bulk_vendor/.test(error.message || "")) {
+      ({
+        data,
+        error
+      } = await fetchAllRows(q("p_code,channel,qty,plan_date")));
+    }
+    setA2Loading(false);
+    if (error) return console.error("분석2 조회 오류:", error.message);
+    setA2Rows(data || []);
+  };
+
   // ── 월별비교: 지정 월 범위의 완료 데이터 + 인원 기록 ──
   // plan_date가 date/timestamp 어느 쪽이어도 마지막 날이 빠지지 않도록 "다음 달 1일 미만"으로 조회
   const loadMonthly = async (fromYm, toYm) => {
@@ -9870,6 +9931,57 @@ function App() {
     XLSX.writeFile(wb, "생산분석_" + anaFrom + "_" + anaTo + ".xlsx");
   };
 
+  // ── 분석2 엑셀 다운로드 (요일별 / 업체×요일 / 업체별 / 일자별) ──
+  const exportAnalysis2Excel = () => {
+    const wb = XLSX.utils.book_new();
+    const wdRows = [["요일", "생산일수", "낱개 합계", "낱개 일평균", "낱개 비중(%)"]];
+    A2_WD.forEach(w => {
+      const W = a2Wd[w],
+        n = W.days.size;
+      wdRows.push([WEEKDAY_KR[w] + "요일", n, W.unit, n ? Math.round(W.unit / n) : 0, a2TotalUnit ? Number((W.unit / a2TotalUnit * 100).toFixed(1)) : 0]);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(wdRows), "요일별생산량");
+    const cwRows = [["업체", ...A2_WD.map(w => WEEKDAY_KR[w] + " 합계"), ...A2_WD.map(w => WEEKDAY_KR[w] + " 일평균"), "합계"]];
+    a2ChKeys.forEach(k => {
+      const C = a2Ch[k];
+      cwRows.push([k, ...A2_WD.map(w => C.wd[w] ? C.wd[w].unit : 0), ...A2_WD.map(w => {
+        const n = a2Wd[w].days.size;
+        return n ? Math.round((C.wd[w] ? C.wd[w].unit : 0) / n) : 0;
+      }), C.unit]);
+    });
+    cwRows.push(["총 수량", ...A2_WD.map(w => a2Wd[w].unit), ...A2_WD.map(w => {
+      const n = a2Wd[w].days.size;
+      return n ? Math.round(a2Wd[w].unit / n) : 0;
+    }), a2TotalUnit]);
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(cwRows), "업체x요일_낱개");
+    const chRows = [["순위", "업체", "낱개 합계", "낱개 비율(%)", "생산일수", "생산일 평균 낱개"]];
+    [...a2ChKeys].sort((a, b) => a2Ch[b].unit - a2Ch[a].unit).forEach((k, i) => {
+      const C = a2Ch[k];
+      chRows.push([i + 1, k, C.unit, a2TotalUnit ? Number((C.unit / a2TotalUnit * 100).toFixed(1)) : 0, C.days.size, C.days.size ? Math.round(C.unit / C.days.size) : 0]);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(chRows), "업체별낱개");
+    const dRows = [["날짜", "요일", ...a2ChKeys.map(k => k + " 낱개"), "낱개 합계"]];
+    a2DateKeys.forEach(d => {
+      const D = a2Date[d];
+      dRows.push([d, WEEKDAY_KR[new Date(d + "T00:00:00Z").getUTCDay()], ...a2ChKeys.map(k => D.ch[k] ? D.ch[k].unit : 0), D.unit]);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(dRows), "일자별업체낱개");
+    const sRows = [["순위", "낱개코드", "낱개명", "기간 합계", "비중(%)", "주평균", "월평균", "분기평균", "최대 주 사용량", "생산일 일평균", "현재 재고", "입고예정", "재고 소진 예상(일)"]];
+    a2SKeys.forEach((k, i) => {
+      const t = a2SStat(k);
+      sRows.push([i + 1, k, sName(k), a2S[k].total, a2STotal ? Number((a2S[k].total / a2STotal * 100).toFixed(1)) : 0, Math.round(t.wAvg), Math.round(t.mAvg), Math.round(t.qAvg), t.maxWk, Math.round(t.dAvg), t.stock, t.pend, t.cover != null ? Number(t.cover.toFixed(1)) : ""]);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sRows), "낱개종류별_요약");
+    const mRows = [["낱개코드", "낱개명", ...a2Buckets.map(b => {
+      const L = a2BucketLbl(b);
+      return L.label + (a2Gran === "week" ? " " + L.sub : "");
+    }), "합계"]];
+    a2SKeys.forEach(k => mRows.push([k, sName(k), ...a2Buckets.map(b => a2S[k].b[b] || 0), a2S[k].total]));
+    mRows.push(["", "합계", ...a2Buckets.map(b => a2SKeys.reduce((x, k) => x + (a2S[k].b[b] || 0), 0)), a2STotal]);
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(mRows), "낱개종류별_" + A2_GRAN[a2Gran]);
+    XLSX.writeFile(wb, "분석2_" + a2Range.from + "_" + a2Range.to + ".xlsx");
+  };
+
   // ── 월별비교 엑셀 다운로드 (월별요약 / 제품별 / 낱개 종류별 / 두 달 비교) ──
   const exportMonthlyExcel = () => {
     if (!mcRows.length) return alert("조회된 생산 데이터가 없어요.");
@@ -9951,6 +10063,10 @@ function App() {
     } = periodRange(anaPeriodType, anaAnchor, anaCustomFrom, anaCustomTo);
     loadAnalysis(from, to);
   }, [user, tab, anaPeriodType, anaAnchor, anaCustomFrom, anaCustomTo]);
+  useEffect(() => {
+    if (!user || tab !== "분석2") return;
+    loadAnalysis2(a2Range.from, a2Range.to);
+  }, [user, tab, a2Range]);
   useEffect(() => {
     if (!user || tab !== "월별비교") return;
     loadMonthly(mcRange.from, mcRange.to);
@@ -12119,6 +12235,314 @@ function App() {
   const anaPackTotal = anaPackDayKeys.reduce((a, d) => a + anaPackDayMap[d], 0);
   const anaPackAvg = anaPackDayKeys.length ? anaPackTotal / anaPackDayKeys.length : 0;
   const anaPackMax = anaPackDayKeys.length ? Math.max(...anaPackDayKeys.map(d => anaPackDayMap[d])) : 0;
+  // ══ 분석2: 요일별 생산량 + 업체별 낱개 (요일별) ══
+  const A2_WD = [1, 2, 3, 4, 5, 6, 0]; // 월~일 순서
+  const a2UnitsOf = code => bomOf(code).reduce((a, c) => a + (c.qty || 0), 0);
+  // 분석은 출고업체 단위로만 집계 (대량납품은 납품업체명과 관계없이 "대량납품" 하나로 묶음)
+  const a2Key = r => (r.channel || "미입력").trim() || "미입력";
+  const a2Wd = {};
+  A2_WD.forEach(w => {
+    a2Wd[w] = {
+      days: new Set(),
+      qty: 0,
+      unit: 0,
+      ch: {}
+    };
+  });
+  const a2Ch = {}; // {업체:{qty,unit,days:Set,wd:{w:{qty,unit}}}}
+  const a2Date = {}; // {날짜:{qty,unit,ch:{업체:{qty,unit}}}}
+  a2Rows.forEach(r => {
+    const d = (r.plan_date || "").slice(0, 10);
+    if (!d) return;
+    const w = new Date(d + "T00:00:00Z").getUTCDay();
+    const q = r.qty || 0,
+      u = q * a2UnitsOf(r.p_code),
+      k = a2Key(r);
+    const W = a2Wd[w];
+    W.days.add(d);
+    W.qty += q;
+    W.unit += u;
+    if (!W.ch[k]) W.ch[k] = {
+      qty: 0,
+      unit: 0
+    };
+    W.ch[k].qty += q;
+    W.ch[k].unit += u;
+    if (!a2Ch[k]) a2Ch[k] = {
+      qty: 0,
+      unit: 0,
+      days: new Set(),
+      wd: {}
+    };
+    const C = a2Ch[k];
+    C.qty += q;
+    C.unit += u;
+    C.days.add(d);
+    if (!C.wd[w]) C.wd[w] = {
+      qty: 0,
+      unit: 0
+    };
+    C.wd[w].qty += q;
+    C.wd[w].unit += u;
+    if (!a2Date[d]) a2Date[d] = {
+      qty: 0,
+      unit: 0,
+      ch: {}
+    };
+    a2Date[d].qty += q;
+    a2Date[d].unit += u;
+    if (!a2Date[d].ch[k]) a2Date[d].ch[k] = {
+      qty: 0,
+      unit: 0
+    };
+    a2Date[d].ch[k].qty += q;
+    a2Date[d].ch[k].unit += u;
+  });
+  const a2Pick = o => o ? a2Metric === "unit" ? o.unit : o.qty : 0;
+  const a2Unit = a2Metric === "unit" ? "개(낱개)" : "개(완제품)";
+  const a2Fmt = v => Math.round(v).toLocaleString();
+  // 화면에 보여줄 요일: 월~금은 항상, 토·일은 생산이 있었던 경우만
+  const a2WdShow = A2_WD.filter(w => w >= 1 && w <= 5 || a2Wd[w].days.size > 0);
+  const a2WdVal = (w, obj) => {
+    const n = a2Wd[w].days.size;
+    const v = a2Pick(obj);
+    return a2Mode === "avg" ? n ? v / n : 0 : v;
+  };
+  // 업체 목록 (선택 기준 내림차순) + 색상 (업체 색상 우선, 겹치면 팔레트에서 대체)
+  const a2ChKeys = Object.keys(a2Ch).sort((a, b) => a2Pick(a2Ch[b]) - a2Pick(a2Ch[a]));
+  const a2ChColor = {};
+  {
+    const used = new Set();
+    a2ChKeys.forEach((k, i) => {
+      const base = k.split(" · ")[0];
+      let c = channels.find(x => x.name === base)?.color;
+      if (!c || used.has(c)) c = COLORS.find(x => !used.has(x)) || COLORS[i % COLORS.length];
+      used.add(c);
+      a2ChColor[k] = c;
+    });
+  }
+  const a2TotalQty = a2Rows.reduce((a, r) => a + (r.qty || 0), 0);
+  const a2TotalUnit = Object.values(a2Ch).reduce((a, c) => a + c.unit, 0);
+  const a2TotalPick = a2Metric === "unit" ? a2TotalUnit : a2TotalQty;
+  const a2DateKeys = Object.keys(a2Date).sort();
+  const a2ProdDays = a2DateKeys.length;
+  const a2BestWd = [...A2_WD].filter(w => a2Wd[w].days.size > 0).sort((a, b) => a2Pick(a2Wd[b]) / a2Wd[b].days.size - a2Pick(a2Wd[a]) / a2Wd[a].days.size)[0];
+  const a2NoBom = [...new Set(a2Rows.filter(r => !a2UnitsOf(r.p_code)).map(r => r.p_code))];
+  // ══ 분석2 · 낱개 종류별 사용량 (완료 수량 × BOM 구성) ══
+  const A2_GRAN = {
+    week: "주별",
+    month: "월별",
+    quarter: "분기별"
+  };
+  const a2BucketOf = d => a2Gran === "week" ? salesWeekStart(d) : a2Gran === "month" ? d.slice(0, 7) : d.slice(0, 4) + "-Q" + (Math.floor((Number(d.slice(5, 7)) - 1) / 3) + 1);
+  const a2BucketSpan = b => {
+    if (a2Gran === "week") return [b, addDays(b, 6)];
+    if (a2Gran === "month") {
+      const y = +b.slice(0, 4),
+        m = +b.slice(5, 7);
+      return [b + "-01", new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10)];
+    }
+    const y = +b.slice(0, 4),
+      q = +b.slice(6);
+    const sm = (q - 1) * 3 + 1;
+    return [y + "-" + String(sm).padStart(2, "0") + "-01", new Date(Date.UTC(y, sm + 2, 0)).toISOString().slice(0, 10)];
+  };
+  const a2BucketLbl = b => {
+    const [st, en] = a2BucketSpan(b);
+    const part = st < a2Range.from || en > a2Range.to;
+    if (a2Gran === "week") return {
+      label: b.slice(5).replace("-", "/"),
+      sub: "~" + en.slice(5).replace("-", "/") + (part ? " *" : "")
+    };
+    if (a2Gran === "month") return {
+      label: b.slice(2, 4) + "년 " + Number(b.slice(5, 7)) + "월",
+      sub: part ? "일부 *" : ""
+    };
+    return {
+      label: b.slice(2, 4) + "년 " + b.slice(6) + "분기",
+      sub: part ? "일부 *" : ""
+    };
+  };
+  // 기간 안의 모든 구간 (사용 0인 구간도 표시)
+  const a2Buckets = (() => {
+    const out = [];
+    let d = a2Range.from,
+      guard = 0;
+    while (d <= a2Range.to && guard++ < 4000) {
+      const b = a2BucketOf(d);
+      if (out[out.length - 1] !== b) out.push(b);
+      d = addDays(d, 1);
+    }
+    return out;
+  })();
+  const a2BomBy = {};
+  bomData.forEach(b => {
+    (a2BomBy[b.p_code] = a2BomBy[b.p_code] || []).push(b);
+  });
+  const a2S = {};
+  a2Rows.forEach(r => {
+    const d = (r.plan_date || "").slice(0, 10);
+    if (!d) return;
+    const bk = a2BucketOf(d),
+      wk = salesWeekStart(d),
+      ck = a2Key(r);
+    (a2BomBy[r.p_code] || []).forEach(c => {
+      const u = (r.qty || 0) * (c.qty || 0);
+      if (!u) return;
+      const S = a2S[c.s_code] || (a2S[c.s_code] = {
+        code: c.s_code,
+        total: 0,
+        b: {},
+        wk: {},
+        prod: {},
+        ch: {},
+        days: new Set()
+      });
+      S.total += u;
+      S.b[bk] = (S.b[bk] || 0) + u;
+      S.wk[wk] = (S.wk[wk] || 0) + u;
+      S.prod[r.p_code] = (S.prod[r.p_code] || 0) + u;
+      S.ch[ck] = (S.ch[ck] || 0) + u;
+      S.days.add(d);
+    });
+  });
+  const a2SDays = daysBetween(a2Range.from, a2Range.to);
+  const a2SKeys = Object.keys(a2S).sort((a, b) => a2S[b].total - a2S[a].total);
+  const a2STotal = a2SKeys.reduce((a, k) => a + a2S[k].total, 0);
+  const S_PALETTE = ["#5aa9e6", "#b06ad0", "#6fcf97", "#f2994a", "#eb5757", "#56ccf2", "#f2c94c", "#bb6bd9", "#27ae60", "#9b8579", "#4db6ac", "#e0a0c0", "#a0c060", "#c0a060"];
+  const a2SColor = {};
+  {
+    const used = new Set();
+    a2SKeys.forEach((k, i) => {
+      let c = sColor(k);
+      if (!c || used.has(c)) c = S_PALETTE.find(x => !used.has(x)) || S_PALETTE[i % S_PALETTE.length];
+      used.add(c);
+      a2SColor[k] = c;
+    });
+  }
+  const a2SStock = code => stock.filter(x => x.s_code === code && !x.is_pending).reduce((a, x) => a + (x.qty || 0), 0);
+  const a2SPend = code => stock.filter(x => x.s_code === code && x.is_pending).reduce((a, x) => a + (x.qty || 0), 0);
+  const a2SStat = k => {
+    const S = a2S[k];
+    const wkVals = Object.values(S.wk);
+    const wAvg = S.total / (a2SDays / 7),
+      mAvg = S.total / (a2SDays / 30.44),
+      qAvg = S.total / (a2SDays / 91.31);
+    const st = a2SStock(k);
+    const dAvg = S.total / (a2ProdDays || 1); // 생산일 기준 하루 평균 사용량
+    return {
+      wAvg,
+      mAvg,
+      qAvg,
+      dAvg,
+      maxWk: wkVals.length ? Math.max(...wkVals) : 0,
+      stock: st,
+      pend: a2SPend(k),
+      cover: dAvg > 0 ? st / dAvg : null
+    };
+  };
+  const a2STop = a2SKeys.slice(0, 10),
+    a2SRest = a2SKeys.slice(10);
+  const a2SChart = a2Buckets.map(b => ({
+    ...a2BucketLbl(b),
+    segs: [...a2STop.map(k => ({
+      key: k,
+      name: sName(k),
+      value: a2S[k].b[b] || 0,
+      color: a2SColor[k]
+    })), ...(a2SRest.length ? [{
+      key: "etc",
+      name: "기타 " + a2SRest.length + "종",
+      value: a2SRest.reduce((a, k) => a + (a2S[k].b[b] || 0), 0),
+      color: "#5a6a5a"
+    }] : [])]
+  }));
+  const a2SHeatMax = Math.max(1, ...a2SKeys.flatMap(k => a2Buckets.map(b => a2S[k].b[b] || 0)));
+  const a2SSel = a2SelS && a2S[a2SelS] ? a2SelS : "";
+
+  // 차트 데이터
+  const a2WdChart = a2WdShow.map(w => ({
+    label: WEEKDAY_KR[w],
+    sub: a2Wd[w].days.size + "일",
+    segs: [{
+      key: "전체",
+      name: "전체",
+      value: a2WdVal(w, a2Wd[w]),
+      color: a2Metric === "unit" ? "#4db6ac" : "#f5c97a"
+    }]
+  }));
+  const a2WdChChart = a2WdShow.map(w => ({
+    label: WEEKDAY_KR[w],
+    sub: a2Wd[w].days.size + "일",
+    segs: a2ChKeys.map(k => ({
+      key: k,
+      name: k,
+      value: a2WdVal(w, a2Wd[w].ch[k]),
+      color: a2ChColor[k]
+    }))
+  }));
+  const a2DateChart = a2DateKeys.map(d => ({
+    label: d.slice(5).replace("-", "/"),
+    sub: WEEKDAY_KR[new Date(d + "T00:00:00Z").getUTCDay()],
+    segs: a2ChKeys.map(k => ({
+      key: k,
+      name: k,
+      value: a2Pick(a2Date[d].ch[k]),
+      color: a2ChColor[k]
+    }))
+  }));
+  // 업체×요일 히트맵 최대값
+  const a2HeatMax = Math.max(1, ...a2ChKeys.flatMap(k => a2WdShow.map(w => a2WdVal(w, a2Ch[k].wd[w]))));
+  // ── 업체별 추이 (세부탭) ──
+  const a2DateLbl = d => ({
+    label: d.slice(5).replace("-", "/"),
+    sub: WEEKDAY_KR[new Date(d + "T00:00:00Z").getUTCDay()]
+  });
+  // 업체 하나의 일자별 막대 데이터 (x축은 전체 생산일로 맞춰서 업체끼리 비교 가능)
+  const a2ChDateChart = k => a2DateKeys.map(d => ({
+    ...a2DateLbl(d),
+    segs: [{
+      key: k,
+      name: k,
+      value: a2Pick(a2Date[d].ch[k]),
+      color: a2ChColor[k]
+    }]
+  }));
+  // 선택 업체의 제품별 생산 내역
+  const a2SelValid = a2SelCh !== "__all__" && a2Ch[a2SelCh];
+  const a2SelProd = (() => {
+    if (!a2SelValid) return [];
+    const m = {};
+    a2Rows.forEach(r => {
+      if (a2Key(r) !== a2SelCh) return;
+      const q = r.qty || 0;
+      if (!m[r.p_code]) m[r.p_code] = {
+        code: r.p_code,
+        qty: 0,
+        unit: 0,
+        days: new Set()
+      };
+      m[r.p_code].qty += q;
+      m[r.p_code].unit += q * a2UnitsOf(r.p_code);
+      m[r.p_code].days.add((r.plan_date || "").slice(0, 10));
+    });
+    return Object.values(m).sort((a, b) => a2Pick(b) - a2Pick(a));
+  })();
+  const a2SelWdChart = a2SelValid ? a2WdShow.map(w => {
+    const C = a2Ch[a2SelCh].wd[w];
+    const n = a2Wd[w].days.size;
+    const v = a2Pick(C);
+    return {
+      label: WEEKDAY_KR[w],
+      sub: n + "일",
+      segs: [{
+        key: a2SelCh,
+        name: a2SelCh,
+        value: a2Mode === "avg" ? n ? v / n : 0 : v,
+        color: a2ChColor[a2SelCh]
+      }]
+    };
+  }) : [];
   // ══ 월별비교: 월 단위 집계 (완료 수량 기준, 낱개 = 완제품 × BOM 구성) ══
   const mcBomBy = {};
   bomData.forEach(b => {
@@ -13568,7 +13992,7 @@ function App() {
       flexWrap: "wrap",
       alignItems: "center"
     }
-  }, ["낱개재고", "완제품생산", "생산계획", "BOM관리", "제품마스터", "생산로그", "취소복귀로그", "분석", "월별비교", "판매추이", "추적", "전광판", "설정"].map(t => /*#__PURE__*/React.createElement("button", {
+  }, ["낱개재고", "완제품생산", "생산계획", "BOM관리", "제품마스터", "생산로그", "취소복귀로그", "분석", "분석2", "월별비교", "판매추이", "추적", "전광판", "설정"].map(t => /*#__PURE__*/React.createElement("button", {
     key: t,
     onClick: () => switchTab(t),
     style: {
@@ -13583,7 +14007,7 @@ function App() {
       fontWeight: tab === t ? 700 : 400,
       boxShadow: tab === t && t === "전광판" ? "0 0 8px rgba(0,255,136,.35)" : "none"
     }
-  }, t === "전광판" ? "📺 전광판" : t === "취소복귀로그" ? "📝 취소·복귀 로그" : t === "분석" ? "📊 분석" : t === "월별비교" ? "📆 월별비교" : t === "판매추이" ? "🛒 판매추이" : t === "추적" ? "🔍 추적" : t, (t === "제품마스터" && setupNeeded.length > 0 || t === "BOM관리" && setupNeeded.some(x => x.noBom)) && /*#__PURE__*/React.createElement("span", {
+  }, t === "전광판" ? "📺 전광판" : t === "취소복귀로그" ? "📝 취소·복귀 로그" : t === "분석" ? "📊 분석" : t === "분석2" ? "📊 분석2" : t === "월별비교" ? "📆 월별비교" : t === "판매추이" ? "🛒 판매추이" : t === "추적" ? "🔍 추적" : t, (t === "제품마스터" && setupNeeded.length > 0 || t === "BOM관리" && setupNeeded.some(x => x.noBom)) && /*#__PURE__*/React.createElement("span", {
     title: "수정할 제품이 있어요",
     style: {
       display: "inline-block",
@@ -17680,6 +18104,1442 @@ function App() {
         color: "#e89090"
       }
     }, "⚠️ BOM이 등록되지 않은 제품은 낱개 수량이 0으로 계산됩니다. \"BOM관리\" 탭에서 설정해주세요."));
+  })())), tab === "분석2" && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      flexWrap: "wrap",
+      gap: 8
+    }
+  }, /*#__PURE__*/React.createElement(SecTitle, {
+    icon: "📊",
+    title: "분석2 — 요일별 · 업체별 · 낱개 종류별 사용량 (낱개 기준)"
+  }), /*#__PURE__*/React.createElement("button", {
+    onClick: exportAnalysis2Excel,
+    style: {
+      background: "#1a4020",
+      border: "1px solid #4caf5055",
+      borderRadius: 6,
+      color: "#6fcf97",
+      padding: "5px 12px",
+      fontSize: 12,
+      cursor: "pointer",
+      fontFamily: "inherit"
+    }
+  }, "⬇ 엑셀 다운로드")), (() => {
+    const t = today(),
+      y = t.slice(0, 4),
+      m = t.slice(0, 7);
+    const lastMonthEnd = addDays(m + "-01", -1),
+      lastMonthStart = lastMonthEnd.slice(0, 7) + "-01";
+    const presets = [["최근 1주", addDays(t, -6), t], ["최근 1개월", addDays(t, -30), t], ["최근 3개월", addDays(t, -90), t], ["최근 6개월", addDays(t, -182), t], ["최근 1년", addDays(t, -364), t], ["이번 달", m + "-01", t], ["지난 달", lastMonthStart, lastMonthEnd], ["올해", y + "-01-01", t]];
+    const days = daysBetween(a2Range.from, a2Range.to);
+    const dirty = a2Draft.from !== a2Range.from || a2Draft.to !== a2Range.to;
+    return /*#__PURE__*/React.createElement("div", {
+      style: {
+        background: "rgba(255,255,255,.05)",
+        border: "1px solid #7a8a7044",
+        borderRadius: 10,
+        padding: "12px 16px",
+        marginBottom: 12
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 10,
+        alignItems: "center",
+        flexWrap: "wrap"
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "#c8ddb8",
+        fontWeight: 700,
+        fontSize: 13
+      }
+    }, "📅 조회 기간"), /*#__PURE__*/React.createElement("input", {
+      type: "date",
+      value: a2Draft.from,
+      max: a2Draft.to || undefined,
+      onChange: e => setA2Draft(d => ({
+        ...d,
+        from: e.target.value
+      })),
+      style: {
+        ...inp,
+        width: 150
+      }
+    }), /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "#8a9a88"
+      }
+    }, "~"), /*#__PURE__*/React.createElement("input", {
+      type: "date",
+      value: a2Draft.to,
+      min: a2Draft.from || undefined,
+      onChange: e => setA2Draft(d => ({
+        ...d,
+        to: e.target.value
+      })),
+      style: {
+        ...inp,
+        width: 150
+      }
+    }), /*#__PURE__*/React.createElement("button", {
+      onClick: () => applyA2Range(a2Draft.from, a2Draft.to),
+      style: {
+        ...primaryBtn,
+        padding: "6px 16px",
+        fontSize: 13,
+        opacity: dirty ? 1 : .6
+      }
+    }, "🔍 조회"), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: "#8a9a88",
+        marginLeft: "auto"
+      }
+    }, a2Loading ? "불러오는 중..." : a2Range.from + " ~ " + a2Range.to + " (" + days + "일) · 생산완료 " + a2Rows.length.toLocaleString() + "건")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 6,
+        flexWrap: "wrap",
+        marginTop: 10
+      }
+    }, presets.map(([l, f, tt]) => {
+      const on = a2Range.from === f && a2Range.to === tt;
+      return /*#__PURE__*/React.createElement("button", {
+        key: l,
+        onClick: () => applyA2Range(f, tt),
+        style: {
+          padding: "4px 12px",
+          borderRadius: 20,
+          border: "1px solid " + (on ? "#6a8a5a" : "#7a8a7044"),
+          cursor: "pointer",
+          fontFamily: "inherit",
+          fontSize: 12,
+          background: on ? "#6a8a5a" : "rgba(255,255,255,.06)",
+          color: on ? "#fff" : "#c8c8b8",
+          fontWeight: on ? 700 : 400
+        }
+      }, l);
+    })));
+  })(), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 16,
+      alignItems: "center",
+      flexWrap: "wrap",
+      marginBottom: 18,
+      fontSize: 13
+    }
+  }, a2View !== "single" ? /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 6
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: "#a8b8a0",
+      fontWeight: 700
+    }
+  }, "요일 값"), [["avg", "생산일 평균"], ["sum", "합계"]].map(([k, l]) => /*#__PURE__*/React.createElement("button", {
+    key: k,
+    onClick: () => setA2Mode(k),
+    style: {
+      padding: "4px 12px",
+      borderRadius: 20,
+      border: "1px solid " + (a2Mode === k ? "#f5c97a" : "#7a8a7044"),
+      cursor: "pointer",
+      fontFamily: "inherit",
+      fontSize: 12,
+      background: a2Mode === k ? "rgba(245,201,122,.15)" : "rgba(255,255,255,.06)",
+      color: a2Mode === k ? "#f5c97a" : "#c8c8b8",
+      fontWeight: a2Mode === k ? 700 : 400
+    }
+  }, l))) : /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 6
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: "#a8b8a0",
+      fontWeight: 700
+    }
+  }, "집계 단위"), Object.entries(A2_GRAN).map(([k, l]) => /*#__PURE__*/React.createElement("button", {
+    key: k,
+    onClick: () => setA2Gran(k),
+    style: {
+      padding: "4px 12px",
+      borderRadius: 20,
+      border: "1px solid " + (a2Gran === k ? "#f5c97a" : "#7a8a7044"),
+      cursor: "pointer",
+      fontFamily: "inherit",
+      fontSize: 12,
+      background: a2Gran === k ? "rgba(245,201,122,.15)" : "rgba(255,255,255,.06)",
+      color: a2Gran === k ? "#f5c97a" : "#c8c8b8",
+      fontWeight: a2Gran === k ? 700 : 400
+    }
+  }, l)), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 11,
+      color: "#8a9a88",
+      marginLeft: 4
+    }
+  }, "분기별은 기간을 \"최근 1년\"·\"올해\"로 넓혀서 보세요"))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 0,
+      marginBottom: 20,
+      borderBottom: "2px solid #6a8a5a33"
+    }
+  }, [["overview", "📅 요일·전체 현황"], ["bych", "🏢 업체별 생산 추이"], ["single", "🧩 낱개 종류별 사용"]].map(([k, l]) => /*#__PURE__*/React.createElement("button", {
+    key: k,
+    onClick: () => setA2View(k),
+    style: {
+      padding: "9px 20px",
+      border: "none",
+      borderBottom: "3px solid " + (a2View === k ? "#f5c97a" : "transparent"),
+      marginBottom: -2,
+      background: "transparent",
+      cursor: "pointer",
+      fontFamily: "inherit",
+      fontSize: 14,
+      fontWeight: a2View === k ? 700 : 400,
+      color: a2View === k ? "#f5c97a" : "#a8b8a0"
+    }
+  }, l))), a2View === "overview" && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 14,
+      flexWrap: "wrap",
+      marginBottom: 24
+    }
+  }, /*#__PURE__*/React.createElement(KpiCard, {
+    icon: "📦",
+    label: "총 낱개 생산",
+    value: a2TotalUnit.toLocaleString() + "개",
+    color: "#4db6ac"
+  }), /*#__PURE__*/React.createElement(KpiCard, {
+    icon: "📅",
+    label: "생산일수 / 일평균 낱개",
+    value: a2ProdDays + "일",
+    sub: "하루 평균 낱개 " + (a2ProdDays ? a2Fmt(a2TotalUnit / a2ProdDays) : 0) + "개"
+  }), /*#__PURE__*/React.createElement(KpiCard, {
+    icon: "🏆",
+    label: "가장 많이 만드는 요일",
+    value: a2BestWd != null ? WEEKDAY_KR[a2BestWd] + "요일" : "-",
+    sub: a2BestWd != null ? "생산일 평균 " + a2Fmt(a2Pick(a2Wd[a2BestWd]) / a2Wd[a2BestWd].days.size) + a2Unit : "",
+    color: "#6fcf97"
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginBottom: 28
+    }
+  }, /*#__PURE__*/React.createElement(SecTitle, {
+    icon: "📅",
+    title: "요일별 생산량 (" + (a2Mode === "avg" ? "생산일 평균" : "합계") + " · " + (a2Metric === "unit" ? "낱개" : "완제품") + ")"
+  }), /*#__PURE__*/React.createElement(StackedBarChart, {
+    data: a2WdChart,
+    unit: "개",
+    height: 220
+  }), /*#__PURE__*/React.createElement(Tbl, {
+    headers: ["요일", "생산일수", "낱개 합계", "낱개 일평균", "낱개 비중"]
+  }, a2WdShow.map(w => {
+    const W = a2Wd[w],
+      n = W.days.size,
+      share = a2TotalUnit ? W.unit / a2TotalUnit * 100 : 0;
+    return /*#__PURE__*/React.createElement("tr", {
+      key: w
+    }, /*#__PURE__*/React.createElement(Td, {
+      style: {
+        color: w === 0 ? "#e89090" : w === 6 ? "#8ac8f0" : "#f5c97a",
+        fontWeight: 700
+      }
+    }, WEEKDAY_KR[w], "요일"), /*#__PURE__*/React.createElement(Td, null, n, "일"), /*#__PURE__*/React.createElement(Td, null, W.unit.toLocaleString(), "개"), /*#__PURE__*/React.createElement(Td, {
+      style: {
+        color: "#4db6ac",
+        fontWeight: 700
+      }
+    }, n ? a2Fmt(W.unit / n) : 0, "개"), /*#__PURE__*/React.createElement(Td, null, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 8
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        width: 80,
+        height: 6,
+        background: "rgba(255,255,255,.08)",
+        borderRadius: 3,
+        overflow: "hidden"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        width: Math.min(share, 100) + "%",
+        height: "100%",
+        background: "#4db6ac"
+      }
+    })), /*#__PURE__*/React.createElement("span", null, share.toFixed(1), "%"))));
+  }), /*#__PURE__*/React.createElement("tr", {
+    style: {
+      background: "rgba(245,201,122,.06)"
+    }
+  }, /*#__PURE__*/React.createElement(Td, {
+    style: {
+      fontWeight: 700,
+      color: "#f5c97a"
+    }
+  }, "합계"), /*#__PURE__*/React.createElement(Td, {
+    style: {
+      fontWeight: 700
+    }
+  }, a2ProdDays, "일"), /*#__PURE__*/React.createElement(Td, {
+    style: {
+      fontWeight: 700
+    }
+  }, a2TotalUnit.toLocaleString(), "개"), /*#__PURE__*/React.createElement(Td, null, a2ProdDays ? a2Fmt(a2TotalUnit / a2ProdDays) : 0, "개"), /*#__PURE__*/React.createElement(Td, null, "100%"))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 6,
+      fontSize: 11,
+      color: "#8a9a88"
+    }
+  }, "※ 생산일 평균 = 그 요일 합계 ÷ 실제로 생산한 그 요일 날짜 수 (요일마다 횟수가 달라서 평균으로 비교하는 게 정확해요)")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginBottom: 28
+    }
+  }, /*#__PURE__*/React.createElement(SecTitle, {
+    icon: "🏢",
+    title: "업체별 요일 생산량 (" + (a2Mode === "avg" ? "생산일 평균" : "합계") + " · " + (a2Metric === "unit" ? "낱개" : "완제품") + ")"
+  }), /*#__PURE__*/React.createElement(ChartLegend, {
+    items: a2ChKeys.map(k => ({
+      label: k,
+      color: a2ChColor[k]
+    }))
+  }), /*#__PURE__*/React.createElement(StackedBarChart, {
+    data: a2WdChChart,
+    unit: "개",
+    height: 260
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      overflowX: "auto",
+      marginTop: 6
+    }
+  }, /*#__PURE__*/React.createElement("table", {
+    style: {
+      width: "100%",
+      borderCollapse: "collapse",
+      fontSize: 13,
+      background: "rgba(255,255,255,.03)",
+      border: "1px solid #c8821a33"
+    }
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
+    style: {
+      background: "rgba(200,130,26,.18)"
+    }
+  }, /*#__PURE__*/React.createElement("th", {
+    style: {
+      padding: "8px 12px",
+      textAlign: "left",
+      color: "#c8ddb8"
+    }
+  }, "업체"), a2WdShow.map(w => /*#__PURE__*/React.createElement("th", {
+    key: w,
+    style: {
+      padding: "8px 10px",
+      textAlign: "right",
+      color: w === 0 ? "#e89090" : w === 6 ? "#8ac8f0" : "#c8ddb8"
+    }
+  }, WEEKDAY_KR[w])), /*#__PURE__*/React.createElement("th", {
+    style: {
+      padding: "8px 12px",
+      textAlign: "right",
+      color: "#f5c97a"
+    }
+  }, "기간 합계"), /*#__PURE__*/React.createElement("th", {
+    style: {
+      padding: "8px 12px",
+      textAlign: "right",
+      color: "#c8ddb8"
+    }
+  }, "비율"))), /*#__PURE__*/React.createElement("tbody", null, a2ChKeys.map(k => {
+    const C = a2Ch[k];
+    const tot = a2Pick(C);
+    return /*#__PURE__*/React.createElement("tr", {
+      key: k
+    }, /*#__PURE__*/React.createElement("td", {
+      style: {
+        padding: "7px 12px",
+        borderBottom: "1px solid #6a6a6444",
+        whiteSpace: "nowrap"
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        display: "inline-block",
+        width: 10,
+        height: 10,
+        borderRadius: 3,
+        background: a2ChColor[k],
+        marginRight: 6
+      }
+    }), k), a2WdShow.map(w => {
+      const v = a2WdVal(w, C.wd[w]);
+      return /*#__PURE__*/React.createElement("td", {
+        key: w,
+        style: {
+          padding: "7px 10px",
+          borderBottom: "1px solid #6a6a6444",
+          textAlign: "right",
+          fontVariantNumeric: "tabular-nums",
+          background: v ? "rgba(77,182,172," + (0.08 + v / a2HeatMax * 0.5).toFixed(2) + ")" : "transparent",
+          color: v ? "#e8f0e0" : "#5a6a58"
+        }
+      }, v ? a2Fmt(v) : "-");
+    }), /*#__PURE__*/React.createElement("td", {
+      style: {
+        padding: "7px 12px",
+        borderBottom: "1px solid #6a6a6444",
+        textAlign: "right",
+        fontWeight: 700,
+        color: "#f5c97a"
+      }
+    }, tot.toLocaleString()), /*#__PURE__*/React.createElement("td", {
+      style: {
+        padding: "7px 12px",
+        borderBottom: "1px solid #6a6a6444",
+        textAlign: "right"
+      }
+    }, a2TotalPick ? (tot / a2TotalPick * 100).toFixed(1) : 0, "%"));
+  }), a2ChKeys.length > 0 && /*#__PURE__*/React.createElement("tr", {
+    style: {
+      background: "rgba(245,201,122,.1)",
+      borderTop: "2px solid #c8821a66"
+    }
+  }, /*#__PURE__*/React.createElement("td", {
+    style: {
+      padding: "8px 12px",
+      fontWeight: 800,
+      color: "#f5c97a",
+      whiteSpace: "nowrap"
+    }
+  }, "총 수량"), a2WdShow.map(w => {
+    const v = a2WdVal(w, a2Wd[w]);
+    return /*#__PURE__*/React.createElement("td", {
+      key: w,
+      style: {
+        padding: "8px 10px",
+        textAlign: "right",
+        fontWeight: 800,
+        fontVariantNumeric: "tabular-nums",
+        color: v ? "#f5c97a" : "#5a6a58"
+      }
+    }, v ? a2Fmt(v) : "-");
+  }), /*#__PURE__*/React.createElement("td", {
+    style: {
+      padding: "8px 12px",
+      textAlign: "right",
+      fontWeight: 800,
+      color: "#f5c97a"
+    }
+  }, a2TotalPick.toLocaleString()), /*#__PURE__*/React.createElement("td", {
+    style: {
+      padding: "8px 12px",
+      textAlign: "right",
+      fontWeight: 700
+    }
+  }, "100%")), a2ChKeys.length === 0 && /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
+    colSpan: a2WdShow.length + 3,
+    style: {
+      padding: 16,
+      textAlign: "center",
+      color: "#8a9a88"
+    }
+  }, "데이터가 없습니다."))))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 6,
+      fontSize: 11,
+      color: "#8a9a88"
+    }
+  }, "※ 진한 칸일수록 많이 만든 요일이에요. 단위: ", a2Unit, " · ", a2Mode === "avg" ? "요일 칸은 생산일 평균" : "요일 칸은 기간 합계")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginBottom: 28
+    }
+  }, /*#__PURE__*/React.createElement(SecTitle, {
+    icon: "📦",
+    title: "업체별 낱개 생산 현황"
+  }), /*#__PURE__*/React.createElement(BarRankChart, {
+    unit: "개",
+    data: [...a2ChKeys].sort((a, b) => a2Ch[b].unit - a2Ch[a].unit).map(k => ({
+      label: k,
+      value: a2Ch[k].unit,
+      color: a2ChColor[k]
+    }))
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 12
+    }
+  }, /*#__PURE__*/React.createElement(Tbl, {
+    headers: ["순위", "업체", "낱개 합계", "낱개 비율", "생산일수", "생산일 평균 낱개", "많이 만드는 요일"]
+  }, [...a2ChKeys].sort((a, b) => a2Ch[b].unit - a2Ch[a].unit).map((k, i) => {
+    const C = a2Ch[k];
+    const topW = Object.keys(C.wd).map(Number).sort((a, b) => C.wd[b].unit - C.wd[a].unit)[0];
+    return /*#__PURE__*/React.createElement("tr", {
+      key: k
+    }, /*#__PURE__*/React.createElement(Td, null, i + 1), /*#__PURE__*/React.createElement(Td, null, /*#__PURE__*/React.createElement("span", {
+      style: {
+        display: "inline-block",
+        width: 10,
+        height: 10,
+        borderRadius: 3,
+        background: a2ChColor[k],
+        marginRight: 6
+      }
+    }), k), /*#__PURE__*/React.createElement(Td, {
+      style: {
+        color: "#4db6ac",
+        fontWeight: 700
+      }
+    }, C.unit.toLocaleString(), "개"), /*#__PURE__*/React.createElement(Td, null, a2TotalUnit ? (C.unit / a2TotalUnit * 100).toFixed(1) : 0, "%"), /*#__PURE__*/React.createElement(Td, null, C.days.size, "일"), /*#__PURE__*/React.createElement(Td, null, C.days.size ? a2Fmt(C.unit / C.days.size) : 0, "개"), /*#__PURE__*/React.createElement(Td, null, topW != null ? WEEKDAY_KR[topW] + "요일" : "-"));
+  }), a2ChKeys.length === 0 && /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement(Td, {
+    colSpan: 7,
+    style: {
+      textAlign: "center",
+      color: "#8a9a88"
+    }
+  }, "데이터가 없습니다.")))), a2NoBom.length > 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 6,
+      fontSize: 11,
+      color: "#e89090"
+    }
+  }, "⚠️ BOM 미등록 제품 ", a2NoBom.length, "개(", a2NoBom.slice(0, 5).map(pName).join(", "), a2NoBom.length > 5 ? " 외" : "", ")은 낱개 0으로 계산돼요. \"BOM관리\" 탭에서 설정해주세요.")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginBottom: 10
+    }
+  }, /*#__PURE__*/React.createElement(SecTitle, {
+    icon: "📈",
+    title: "일자별 업체 생산 추이 (" + (a2Metric === "unit" ? "낱개" : "완제품") + ")"
+  }), /*#__PURE__*/React.createElement(ChartLegend, {
+    items: a2ChKeys.map(k => ({
+      label: k,
+      color: a2ChColor[k]
+    }))
+  }), /*#__PURE__*/React.createElement(StackedBarChart, {
+    data: a2DateChart,
+    unit: "개",
+    height: 240
+  }))), a2View === "single" && (() => {
+    const th = {
+      padding: "8px 10px",
+      color: "#c8ddb8",
+      fontWeight: 600,
+      fontSize: 12.5,
+      borderBottom: "1px solid #6a8a5a55",
+      whiteSpace: "nowrap"
+    };
+    const td = {
+      padding: "6px 10px",
+      borderBottom: "1px solid #6a6a6444",
+      verticalAlign: "middle"
+    };
+    const num = {
+      ...td,
+      textAlign: "right",
+      fontFamily: "monospace",
+      whiteSpace: "nowrap"
+    };
+    const dot = k => /*#__PURE__*/React.createElement("span", {
+      style: {
+        display: "inline-block",
+        width: 10,
+        height: 10,
+        borderRadius: 3,
+        background: a2SColor[k],
+        marginRight: 6,
+        verticalAlign: "middle"
+      }
+    });
+    const coverColor = c => c == null ? "#8a9a88" : c < 2 ? "#ff8080" : c < 5 ? "#f5c97a" : "#6fcf97";
+    const coverTxt = c => c == null ? "-" : c >= 365 ? "1년 이상" : c.toFixed(1) + "일분";
+    const topK = a2SKeys[0];
+    if (!a2SKeys.length) return /*#__PURE__*/React.createElement("div", {
+      style: {
+        color: "#8a9a88",
+        fontSize: 13,
+        textAlign: "center",
+        padding: 30
+      }
+    }, a2Loading ? "불러오는 중..." : "조회 기간에 생산완료(BOM 등록) 데이터가 없어요.");
+    const sel = a2SSel,
+      S = sel ? a2S[sel] : null,
+      st = sel ? a2SStat(sel) : null;
+    return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 14,
+        flexWrap: "wrap",
+        marginBottom: 22
+      }
+    }, /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "🧩",
+      label: "사용한 낱개 종류",
+      value: a2SKeys.length + "종",
+      sub: a2SDays + "일 기간"
+    }), /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "📦",
+      label: "기간 총 사용량",
+      value: a2Fmt(a2STotal) + "개",
+      color: "#4db6ac"
+    }), /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "📅",
+      label: "주평균 / 월평균",
+      value: a2Fmt(a2STotal / (a2SDays / 7)) + "개",
+      sub: "월평균 " + a2Fmt(a2STotal / (a2SDays / 30.44)) + "개 · 분기평균 " + a2Fmt(a2STotal / (a2SDays / 91.31)) + "개"
+    }), /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "🏆",
+      label: "가장 많이 쓴 낱개",
+      value: sName(topK),
+      sub: a2Fmt(a2S[topK].total) + "개 · " + (a2STotal ? (a2S[topK].total / a2STotal * 100).toFixed(1) : 0) + "%",
+      color: "#6fcf97"
+    })), /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginBottom: 26
+      }
+    }, /*#__PURE__*/React.createElement(SecTitle, {
+      icon: "📋",
+      title: "낱개 종류별 사용 요약 (주·월·분기 평균 + 재고 소진 예상)"
+    }), /*#__PURE__*/React.createElement("div", {
+      style: {
+        overflowX: "auto"
+      }
+    }, /*#__PURE__*/React.createElement("table", {
+      style: {
+        width: "100%",
+        borderCollapse: "collapse",
+        fontSize: 13,
+        background: "rgba(255,255,255,.03)",
+        border: "1px solid #c8821a33"
+      }
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
+      style: {
+        background: "rgba(200,130,26,.18)"
+      }
+    }, ["순위", "낱개", "기간 합계", "비중", "주평균", "월평균", "분기평균", "최대 주 사용량", "일평균(생산일)", "현재 재고", "재고 소진 예상"].map((h, i) => /*#__PURE__*/React.createElement("th", {
+      key: h,
+      style: {
+        ...th,
+        textAlign: i >= 2 ? "right" : "left"
+      }
+    }, h)))), /*#__PURE__*/React.createElement("tbody", null, a2SKeys.map((k, i) => {
+      const t = a2SStat(k);
+      const on = sel === k;
+      return /*#__PURE__*/React.createElement("tr", {
+        key: k,
+        onClick: () => setA2SelS(on ? "" : k),
+        style: {
+          cursor: "pointer",
+          background: on ? "rgba(200,130,26,.15)" : "transparent"
+        }
+      }, /*#__PURE__*/React.createElement("td", {
+        style: td
+      }, i + 1), /*#__PURE__*/React.createElement("td", {
+        style: {
+          ...td,
+          fontWeight: 700,
+          color: "#f5c97a",
+          wordBreak: "keep-all"
+        }
+      }, dot(k), sName(k), " ", /*#__PURE__*/React.createElement("span", {
+        style: {
+          color: "#9a7050",
+          fontSize: 11,
+          fontWeight: 400
+        }
+      }, k)), /*#__PURE__*/React.createElement("td", {
+        style: {
+          ...num,
+          fontWeight: 700,
+          color: "#4db6ac"
+        }
+      }, a2Fmt(a2S[k].total)), /*#__PURE__*/React.createElement("td", {
+        style: num
+      }, a2STotal ? (a2S[k].total / a2STotal * 100).toFixed(1) : 0, "%"), /*#__PURE__*/React.createElement("td", {
+        style: {
+          ...num,
+          color: "#f0f0e8",
+          fontWeight: 700
+        }
+      }, a2Fmt(t.wAvg)), /*#__PURE__*/React.createElement("td", {
+        style: num
+      }, a2Fmt(t.mAvg)), /*#__PURE__*/React.createElement("td", {
+        style: num
+      }, a2Fmt(t.qAvg)), /*#__PURE__*/React.createElement("td", {
+        style: num
+      }, a2Fmt(t.maxWk)), /*#__PURE__*/React.createElement("td", {
+        style: {
+          ...num,
+          color: "#f0f0e8"
+        }
+      }, a2Fmt(t.dAvg)), /*#__PURE__*/React.createElement("td", {
+        style: num
+      }, a2Fmt(t.stock), t.pend > 0 && /*#__PURE__*/React.createElement("div", {
+        style: {
+          fontSize: 10,
+          color: "#f2c94c"
+        }
+      }, "+입고예정 ", a2Fmt(t.pend))), /*#__PURE__*/React.createElement("td", {
+        style: {
+          ...num,
+          fontWeight: 700,
+          color: coverColor(t.cover)
+        }
+      }, coverTxt(t.cover)));
+    }), /*#__PURE__*/React.createElement("tr", {
+      style: {
+        background: "rgba(200,130,26,.15)"
+      }
+    }, /*#__PURE__*/React.createElement("td", {
+      style: td
+    }), /*#__PURE__*/React.createElement("td", {
+      style: {
+        ...td,
+        fontWeight: 700,
+        color: "#f5c97a"
+      }
+    }, "합계"), /*#__PURE__*/React.createElement("td", {
+      style: {
+        ...num,
+        fontWeight: 800,
+        color: "#f5c97a"
+      }
+    }, a2Fmt(a2STotal)), /*#__PURE__*/React.createElement("td", {
+      style: num
+    }, "100%"), /*#__PURE__*/React.createElement("td", {
+      style: {
+        ...num,
+        fontWeight: 700
+      }
+    }, a2Fmt(a2STotal / (a2SDays / 7))), /*#__PURE__*/React.createElement("td", {
+      style: num
+    }, a2Fmt(a2STotal / (a2SDays / 30.44))), /*#__PURE__*/React.createElement("td", {
+      style: num
+    }, a2Fmt(a2STotal / (a2SDays / 91.31))), /*#__PURE__*/React.createElement("td", {
+      style: td
+    }), /*#__PURE__*/React.createElement("td", {
+      style: {
+        ...num,
+        fontWeight: 700
+      }
+    }, a2Fmt(a2STotal / (a2ProdDays || 1))), /*#__PURE__*/React.createElement("td", {
+      style: td
+    }), /*#__PURE__*/React.createElement("td", {
+      style: td
+    }))))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginTop: 6,
+        fontSize: 11,
+        color: "#8a9a88",
+        lineHeight: 1.6
+      }
+    }, "※ 평균은 달력 기준(기간 ", a2SDays, "일 ÷ 7일·30.4일·91.3일)이에요. 재고 소진 예상 = 현재 재고(입고예정 제외) ÷ 생산일 기준 일평균 사용량(기간 합계 ÷ 생산일 ", a2ProdDays, "일) — ", /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "#ff8080"
+      }
+    }, "2일 미만"), " · ", /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "#f5c97a"
+      }
+    }, "5일 미만"), " · ", /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "#6fcf97"
+      }
+    }, "5일 이상"), ". 행을 누르면 아래에 상세가 나와요.")), S && /*#__PURE__*/React.createElement("div", {
+      style: {
+        background: "rgba(255,255,255,.03)",
+        border: "1px solid #c8821a55",
+        borderLeft: "4px solid " + a2SColor[sel],
+        borderRadius: 10,
+        padding: "14px 16px",
+        marginBottom: 26
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 14,
+        flexWrap: "wrap",
+        marginBottom: 10
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 16,
+        fontWeight: 800,
+        color: "#f0f0e8"
+      }
+    }, dot(sel), sName(sel)), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 13,
+        color: "#4db6ac",
+        fontWeight: 700
+      }
+    }, "합계 ", a2Fmt(S.total), "개"), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: "#c8c8b8"
+      }
+    }, "주평균 ", a2Fmt(st.wAvg), " · 월평균 ", a2Fmt(st.mAvg), " · 분기평균 ", a2Fmt(st.qAvg)), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: coverColor(st.cover)
+      }
+    }, "일평균 ", a2Fmt(st.dAvg), " · 재고 ", a2Fmt(st.stock), "개 (", coverTxt(st.cover), ")"), /*#__PURE__*/React.createElement("button", {
+      onClick: () => setA2SelS(""),
+      style: {
+        marginLeft: "auto",
+        background: "rgba(255,255,255,.08)",
+        border: "1px solid #7a8a7044",
+        borderRadius: 6,
+        color: "#c8c8b8",
+        padding: "3px 10px",
+        fontSize: 12,
+        cursor: "pointer",
+        fontFamily: "inherit"
+      }
+    }, "✕ 닫기")), /*#__PURE__*/React.createElement(StackedBarChart, {
+      data: a2Buckets.map(b => ({
+        ...a2BucketLbl(b),
+        segs: [{
+          key: sel,
+          name: sName(sel),
+          value: S.b[b] || 0,
+          color: a2SColor[sel]
+        }]
+      })),
+      unit: "개",
+      height: 200
+    }), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 20,
+        flexWrap: "wrap",
+        marginTop: 8
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        flex: "1 1 360px"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700,
+        color: "#c8ddb8",
+        marginBottom: 8
+      }
+    }, "🎁 이 낱개를 쓴 완제품"), /*#__PURE__*/React.createElement(Tbl, {
+      headers: ["완제품", "사용량", "비중"]
+    }, Object.keys(S.prod).sort((a, b) => S.prod[b] - S.prod[a]).map(pc => /*#__PURE__*/React.createElement("tr", {
+      key: pc
+    }, /*#__PURE__*/React.createElement(Td, null, /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "#9a7050",
+        fontSize: 11
+      }
+    }, "[", pc, "] "), /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "#f5c97a",
+        fontWeight: 600
+      }
+    }, pName(pc))), /*#__PURE__*/React.createElement(Td, {
+      style: {
+        color: "#4db6ac",
+        fontWeight: 700
+      }
+    }, a2Fmt(S.prod[pc]), "개"), /*#__PURE__*/React.createElement(Td, null, (S.prod[pc] / S.total * 100).toFixed(1), "%"))))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        flex: "1 1 300px"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700,
+        color: "#c8ddb8",
+        marginBottom: 8
+      }
+    }, "🏢 업체별 사용량"), /*#__PURE__*/React.createElement(BarRankChart, {
+      unit: "개",
+      data: Object.keys(S.ch).sort((a, b) => S.ch[b] - S.ch[a]).map(c => ({
+        label: c,
+        value: S.ch[c],
+        color: a2ChColor[c]
+      }))
+    })))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginBottom: 26
+      }
+    }, /*#__PURE__*/React.createElement(SecTitle, {
+      icon: "📈",
+      title: "낱개 종류별 사용 추이 (" + A2_GRAN[a2Gran] + ")"
+    }), /*#__PURE__*/React.createElement(ChartLegend, {
+      items: [...a2STop.map(k => ({
+        label: sName(k),
+        color: a2SColor[k]
+      })), ...(a2SRest.length ? [{
+        label: "기타 " + a2SRest.length + "종",
+        color: "#5a6a5a"
+      }] : [])]
+    }), /*#__PURE__*/React.createElement(StackedBarChart, {
+      data: a2SChart,
+      unit: "개",
+      height: 250
+    })), /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginBottom: 10
+      }
+    }, /*#__PURE__*/React.createElement(SecTitle, {
+      icon: "🗓",
+      title: "낱개 × " + A2_GRAN[a2Gran] + " 사용량"
+    }), /*#__PURE__*/React.createElement("div", {
+      style: {
+        overflowX: "auto"
+      }
+    }, /*#__PURE__*/React.createElement("table", {
+      style: {
+        width: "100%",
+        borderCollapse: "collapse",
+        fontSize: 12.5,
+        background: "rgba(255,255,255,.03)",
+        border: "1px solid #c8821a33"
+      }
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
+      style: {
+        background: "rgba(200,130,26,.18)"
+      }
+    }, /*#__PURE__*/React.createElement("th", {
+      style: {
+        ...th,
+        textAlign: "left",
+        position: "sticky",
+        left: 0,
+        zIndex: 2,
+        background: "#4a3f30",
+        minWidth: 180
+      }
+    }, "낱개"), a2Buckets.map(b => {
+      const L = a2BucketLbl(b);
+      return /*#__PURE__*/React.createElement("th", {
+        key: b,
+        style: {
+          ...th,
+          textAlign: "right"
+        }
+      }, L.label, L.sub && /*#__PURE__*/React.createElement("div", {
+        style: {
+          fontSize: 10,
+          color: "#8a9a88",
+          fontWeight: 400
+        }
+      }, L.sub));
+    }), /*#__PURE__*/React.createElement("th", {
+      style: {
+        ...th,
+        textAlign: "right",
+        color: "#f5c97a"
+      }
+    }, "합계"), /*#__PURE__*/React.createElement("th", {
+      style: {
+        ...th,
+        textAlign: "right"
+      }
+    }, "구간 평균"))), /*#__PURE__*/React.createElement("tbody", null, a2SKeys.map(k => /*#__PURE__*/React.createElement("tr", {
+      key: k,
+      onClick: () => setA2SelS(sel === k ? "" : k),
+      style: {
+        cursor: "pointer"
+      }
+    }, /*#__PURE__*/React.createElement("td", {
+      style: {
+        ...td,
+        position: "sticky",
+        left: 0,
+        zIndex: 1,
+        background: sel === k ? "#4a4230" : "#353530",
+        fontWeight: 700,
+        color: "#f5c97a",
+        wordBreak: "keep-all"
+      }
+    }, dot(k), sName(k)), a2Buckets.map(b => {
+      const v = a2S[k].b[b] || 0;
+      return /*#__PURE__*/React.createElement("td", {
+        key: b,
+        style: {
+          ...num,
+          background: v ? "rgba(77,182,172," + (0.08 + v / a2SHeatMax * 0.55).toFixed(3) + ")" : "transparent",
+          color: v ? "#f0f0e8" : "#5a6a58"
+        }
+      }, v ? a2Fmt(v) : "-");
+    }), /*#__PURE__*/React.createElement("td", {
+      style: {
+        ...num,
+        fontWeight: 700,
+        color: "#f5c97a"
+      }
+    }, a2Fmt(a2S[k].total)), /*#__PURE__*/React.createElement("td", {
+      style: num
+    }, a2Fmt(a2S[k].total / (a2Buckets.length || 1))))), /*#__PURE__*/React.createElement("tr", {
+      style: {
+        background: "rgba(200,130,26,.15)"
+      }
+    }, /*#__PURE__*/React.createElement("td", {
+      style: {
+        ...td,
+        position: "sticky",
+        left: 0,
+        zIndex: 1,
+        background: "#4a3f30",
+        fontWeight: 700,
+        color: "#f5c97a"
+      }
+    }, "합계"), a2Buckets.map(b => /*#__PURE__*/React.createElement("td", {
+      key: b,
+      style: {
+        ...num,
+        fontWeight: 700,
+        color: "#f5c97a"
+      }
+    }, a2Fmt(a2SKeys.reduce((x, k) => x + (a2S[k].b[b] || 0), 0)))), /*#__PURE__*/React.createElement("td", {
+      style: {
+        ...num,
+        fontWeight: 800,
+        color: "#f5c97a"
+      }
+    }, a2Fmt(a2STotal)), /*#__PURE__*/React.createElement("td", {
+      style: num
+    }, a2Fmt(a2STotal / (a2Buckets.length || 1))))))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginTop: 6,
+        fontSize: 11,
+        color: "#8a9a88",
+        lineHeight: 1.6
+      }
+    }, "※ 진한 칸일수록 많이 쓴 구간이에요. ", /*#__PURE__*/React.createElement("b", null, "*"), " 표시는 조회 기간에 일부 날짜만 포함된 구간이라 실제보다 작게 보일 수 있어요. 주는 월요일 시작이에요.", /*#__PURE__*/React.createElement("br", null), "※ 사용량 = 생산완료 수량 × 현재 BOM 구성 수량 (BOM을 바꾸면 과거 사용량도 새 BOM 기준으로 계산돼요)"), a2NoBom.length > 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginTop: 4,
+        fontSize: 11,
+        color: "#e89090"
+      }
+    }, "⚠️ BOM 미등록 제품 ", a2NoBom.length, "개(", a2NoBom.slice(0, 5).map(pName).join(", "), a2NoBom.length > 5 ? " 외" : "", ")는 사용량에서 빠져요. \"BOM관리\" 탭에서 설정해주세요.")));
+  })(), a2View === "bych" && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 6,
+      flexWrap: "wrap",
+      marginBottom: 18,
+      alignItems: "center"
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: "#a8b8a0",
+      fontWeight: 700,
+      fontSize: 13,
+      marginRight: 4
+    }
+  }, "업체"), [["__all__", "전체 비교", null], ...a2ChKeys.map(k => [k, k, a2ChColor[k]])].map(([k, l, c]) => {
+    const on = (a2SelValid ? a2SelCh : "__all__") === k;
+    return /*#__PURE__*/React.createElement("button", {
+      key: k,
+      onClick: () => setA2SelCh(k),
+      style: {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6,
+        padding: "5px 13px",
+        borderRadius: 20,
+        border: "1px solid " + (on ? c || "#6a8a5a" : "#7a8a7044"),
+        cursor: "pointer",
+        fontFamily: "inherit",
+        fontSize: 12,
+        background: on ? "rgba(255,255,255,.12)" : "rgba(255,255,255,.04)",
+        color: on ? "#fff" : "#c8c8b8",
+        fontWeight: on ? 700 : 400
+      }
+    }, c && /*#__PURE__*/React.createElement("span", {
+      style: {
+        width: 10,
+        height: 10,
+        borderRadius: 3,
+        background: c,
+        display: "inline-block"
+      }
+    }), l);
+  })), a2ChKeys.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      color: "#8a9a88",
+      fontSize: 13,
+      textAlign: "center",
+      padding: 30
+    }
+  }, "조회 기간에 생산완료 데이터가 없어요."), !a2SelValid && a2ChKeys.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, a2ChKeys.map(k => {
+    const C = a2Ch[k];
+    const tot = a2Pick(C);
+    const share = a2TotalPick ? tot / a2TotalPick * 100 : 0;
+    return /*#__PURE__*/React.createElement("div", {
+      key: k,
+      style: {
+        background: "rgba(255,255,255,.03)",
+        border: "1px solid #7a8a7044",
+        borderLeft: "4px solid " + a2ChColor[k],
+        borderRadius: 10,
+        padding: "12px 16px",
+        marginBottom: 14
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 14,
+        flexWrap: "wrap",
+        marginBottom: 6
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      onClick: () => setA2SelCh(k),
+      title: "이 업체 상세 보기",
+      style: {
+        background: "none",
+        border: "none",
+        padding: 0,
+        cursor: "pointer",
+        fontFamily: "inherit",
+        fontSize: 15,
+        fontWeight: 800,
+        color: "#f0f0e8",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 7
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        width: 12,
+        height: 12,
+        borderRadius: 3,
+        background: a2ChColor[k],
+        display: "inline-block"
+      }
+    }), k, " ", /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 11,
+        color: "#8a9a88",
+        fontWeight: 400
+      }
+    }, "상세 ›")), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 13,
+        color: "#f5c97a",
+        fontWeight: 700
+      }
+    }, "합계 ", a2Fmt(tot), a2Unit), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: "#c8c8b8"
+      }
+    }, "비중 ", share.toFixed(1), "%"), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: "#c8c8b8"
+      }
+    }, "생산일 ", C.days.size, "일 / ", a2ProdDays, "일"), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: "#c8c8b8"
+      }
+    }, "생산일 평균 ", C.days.size ? a2Fmt(tot / C.days.size) : 0, "개")), /*#__PURE__*/React.createElement(StackedBarChart, {
+      data: a2ChDateChart(k),
+      unit: "개",
+      height: 170
+    }));
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 22
+    }
+  }, /*#__PURE__*/React.createElement(SecTitle, {
+    icon: "🗓",
+    title: "일자별 × 업체별 생산량 (" + (a2Metric === "unit" ? "낱개" : "완제품") + ")"
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      overflowX: "auto"
+    }
+  }, /*#__PURE__*/React.createElement("table", {
+    style: {
+      width: "100%",
+      borderCollapse: "collapse",
+      fontSize: 13,
+      background: "rgba(255,255,255,.03)",
+      border: "1px solid #c8821a33"
+    }
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
+    style: {
+      background: "rgba(200,130,26,.18)"
+    }
+  }, /*#__PURE__*/React.createElement("th", {
+    style: {
+      padding: "9px 12px",
+      textAlign: "left",
+      color: "#c8ddb8",
+      whiteSpace: "nowrap",
+      position: "sticky",
+      left: 0,
+      zIndex: 2,
+      background: "#4a3f30"
+    }
+  }, "날짜"), a2ChKeys.map(k => /*#__PURE__*/React.createElement("th", {
+    key: k,
+    style: {
+      padding: "9px 12px",
+      textAlign: "right",
+      color: "#c8ddb8",
+      whiteSpace: "nowrap"
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      display: "inline-block",
+      width: 9,
+      height: 9,
+      borderRadius: 2,
+      background: a2ChColor[k],
+      marginRight: 5
+    }
+  }), k)), /*#__PURE__*/React.createElement("th", {
+    style: {
+      padding: "9px 12px",
+      textAlign: "right",
+      color: "#f5c97a",
+      whiteSpace: "nowrap"
+    }
+  }, "합계"))), /*#__PURE__*/React.createElement("tbody", null, [...a2DateKeys].reverse().map(d => {
+    const D = a2Date[d];
+    const w = new Date(d + "T00:00:00Z").getUTCDay();
+    const dayTot = a2Pick(D);
+    return /*#__PURE__*/React.createElement("tr", {
+      key: d
+    }, /*#__PURE__*/React.createElement("td", {
+      style: {
+        padding: "7px 12px",
+        borderBottom: "1px solid #6a6a6444",
+        whiteSpace: "nowrap",
+        color: w === 0 ? "#e89090" : w === 6 ? "#8ac8f0" : "#e0e0d8",
+        position: "sticky",
+        left: 0,
+        zIndex: 1,
+        background: "#353530"
+      }
+    }, d.slice(5).replace("-", "/"), " (", WEEKDAY_KR[w], ")"), a2ChKeys.map(k => {
+      const v = a2Pick(D.ch[k]);
+      const pct = dayTot ? v / dayTot * 100 : 0;
+      const a = v ? 0.10 + 0.6 * (pct / 100) : 0;
+      return /*#__PURE__*/React.createElement("td", {
+        key: k,
+        style: {
+          padding: "7px 12px",
+          borderBottom: "1px solid #6a6a6444",
+          textAlign: "right",
+          fontFamily: "monospace",
+          whiteSpace: "nowrap",
+          background: v ? `rgba(77,182,172,${a.toFixed(3)})` : "transparent",
+          color: v ? "#f0f0e8" : "#5a6a58"
+        }
+      }, v ? /*#__PURE__*/React.createElement(React.Fragment, null, a2Fmt(v), " ", /*#__PURE__*/React.createElement("span", {
+        style: {
+          fontSize: 12,
+          fontWeight: 700,
+          color: pct >= 30 ? "#ffe08a" : "#b8d8d0"
+        }
+      }, "(", pct.toFixed(1), "%)")) : "-");
+    }), /*#__PURE__*/React.createElement("td", {
+      style: {
+        padding: "7px 12px",
+        borderBottom: "1px solid #6a6a6444",
+        textAlign: "right",
+        fontFamily: "monospace",
+        fontWeight: 700,
+        color: "#f5c97a",
+        whiteSpace: "nowrap"
+      }
+    }, a2Fmt(dayTot)));
+  }), /*#__PURE__*/React.createElement("tr", {
+    style: {
+      background: "rgba(200,130,26,.15)"
+    }
+  }, /*#__PURE__*/React.createElement("td", {
+    style: {
+      padding: "9px 12px",
+      fontWeight: 700,
+      color: "#f5c97a",
+      position: "sticky",
+      left: 0,
+      zIndex: 1,
+      background: "#4a3f30"
+    }
+  }, "합계"), a2ChKeys.map(k => {
+    const v = a2Pick(a2Ch[k]);
+    return /*#__PURE__*/React.createElement("td", {
+      key: k,
+      style: {
+        padding: "9px 12px",
+        textAlign: "right",
+        fontFamily: "monospace",
+        fontWeight: 700,
+        color: "#f5c97a",
+        whiteSpace: "nowrap"
+      }
+    }, a2Fmt(v), " ", /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: "#ffe08a"
+      }
+    }, "(", a2TotalPick ? (v / a2TotalPick * 100).toFixed(1) : 0, "%)"));
+  }), /*#__PURE__*/React.createElement("td", {
+    style: {
+      padding: "9px 12px",
+      textAlign: "right",
+      fontFamily: "monospace",
+      fontWeight: 800,
+      color: "#f5c97a",
+      whiteSpace: "nowrap"
+    }
+  }, a2Fmt(a2TotalPick))), /*#__PURE__*/React.createElement("tr", {
+    style: {
+      background: "rgba(77,182,172,.08)"
+    }
+  }, /*#__PURE__*/React.createElement("td", {
+    style: {
+      padding: "7px 12px",
+      fontWeight: 700,
+      color: "#b8d8d0",
+      position: "sticky",
+      left: 0,
+      zIndex: 1,
+      background: "#353530",
+      whiteSpace: "nowrap"
+    }
+  }, "일평균 비중"), a2ChKeys.map(k => {
+    const ps = a2DateKeys.map(d => {
+      const t = a2Pick(a2Date[d]);
+      return t ? a2Pick(a2Date[d].ch[k]) / t * 100 : 0;
+    });
+    const avg = ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : 0;
+    return /*#__PURE__*/React.createElement("td", {
+      key: k,
+      style: {
+        padding: "7px 12px",
+        textAlign: "right",
+        fontFamily: "monospace",
+        fontWeight: 700,
+        color: "#b8d8d0"
+      }
+    }, avg.toFixed(1), "%");
+  }), /*#__PURE__*/React.createElement("td", {
+    style: {
+      padding: "7px 12px",
+      textAlign: "right",
+      fontFamily: "monospace",
+      color: "#8a9a88"
+    }
+  }, "-"))))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 6,
+      fontSize: 11,
+      color: "#8a9a88"
+    }
+  }, "※ 최근 날짜가 위에 있어요. 괄호 안 %는 ", /*#__PURE__*/React.createElement("b", null, "그날 전체 생산량 중 해당 업체 비중"), "이고, 진한 칸일수록 비중이 커요(30% 이상은 노란색). \"일평균 비중\"은 날짜별 비중을 단순 평균한 값이에요. 단위: ", a2Unit))), a2SelValid && (() => {
+    const k = a2SelCh,
+      C = a2Ch[k],
+      tot = a2Pick(C);
+    const best = a2DateKeys.filter(d => a2Pick(a2Date[d].ch[k]) > 0).sort((a, b) => a2Pick(a2Date[b].ch[k]) - a2Pick(a2Date[a].ch[k]))[0];
+    return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 14,
+        flexWrap: "wrap",
+        marginBottom: 22
+      }
+    }, /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "🏢",
+      label: k + " 합계",
+      value: a2Fmt(tot) + "개",
+      sub: a2Metric === "unit" ? "낱개 기준" : "완제품 기준",
+      color: a2ChColor[k]
+    }), /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "📊",
+      label: "전체 대비 비중",
+      value: (a2TotalPick ? tot / a2TotalPick * 100 : 0).toFixed(1) + "%"
+    }), /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "📅",
+      label: "생산일수",
+      value: C.days.size + "일",
+      sub: "전체 생산일 " + a2ProdDays + "일 중"
+    }), /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "⚖️",
+      label: "생산일 평균",
+      value: (C.days.size ? a2Fmt(tot / C.days.size) : 0) + "개"
+    }), /*#__PURE__*/React.createElement(KpiCard, {
+      icon: "🏆",
+      label: "최다 생산일",
+      value: best ? best.slice(5).replace("-", "/") : "-",
+      sub: best ? a2Fmt(a2Pick(a2Date[best].ch[k])) + "개" : "",
+      color: "#6fcf97"
+    })), /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginBottom: 26
+      }
+    }, /*#__PURE__*/React.createElement(SecTitle, {
+      icon: "📈",
+      title: k + " 일자별 생산 추이 (" + (a2Metric === "unit" ? "낱개" : "완제품") + ")"
+    }), /*#__PURE__*/React.createElement(StackedBarChart, {
+      data: a2ChDateChart(k),
+      unit: "개",
+      height: 240
+    })), /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginBottom: 26
+      }
+    }, /*#__PURE__*/React.createElement(SecTitle, {
+      icon: "📅",
+      title: k + " 요일별 생산량 (" + (a2Mode === "avg" ? "생산일 평균" : "합계") + ")"
+    }), /*#__PURE__*/React.createElement(StackedBarChart, {
+      data: a2SelWdChart,
+      unit: "개",
+      height: 200
+    })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(SecTitle, {
+      icon: "🎁",
+      title: k + " 제품별 생산 내역"
+    }), /*#__PURE__*/React.createElement(Tbl, {
+      headers: ["순위", "제품코드", "제품명", "낱개 합계", "생산일수", "비중"]
+    }, a2SelProd.map((p, i) => /*#__PURE__*/React.createElement("tr", {
+      key: p.code
+    }, /*#__PURE__*/React.createElement(Td, null, i + 1), /*#__PURE__*/React.createElement(Td, {
+      style: {
+        color: "#9a7050",
+        fontSize: 12
+      }
+    }, p.code), /*#__PURE__*/React.createElement(Td, {
+      style: {
+        color: "#f5c97a",
+        fontWeight: 700
+      }
+    }, pName(p.code)), /*#__PURE__*/React.createElement(Td, {
+      style: {
+        color: "#4db6ac",
+        fontWeight: 700
+      }
+    }, p.unit.toLocaleString(), "개"), /*#__PURE__*/React.createElement(Td, null, p.days.size, "일"), /*#__PURE__*/React.createElement(Td, null, tot ? (a2Pick(p) / tot * 100).toFixed(1) : 0, "%"))), a2SelProd.length === 0 && /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement(Td, {
+      colSpan: 6,
+      style: {
+        textAlign: "center",
+        color: "#8a9a88"
+      }
+    }, "데이터가 없습니다.")))));
   })())), tab === "월별비교" && renderMonthly(), tab === "생산계획" && /*#__PURE__*/React.createElement(PlanTab, {
     sb: sb,
     user: user,
