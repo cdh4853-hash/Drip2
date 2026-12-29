@@ -33,7 +33,7 @@ select option { background: #2e2e2c; color: #f0ede8; }
 // ※ 이 파일은 배포용(사전 변환본)이에요. 수정은 원본(JSX) 파일에서 하고 다시 변환해요.
 // ════════════════════════════════════════════
 // ★ 앱 버전 — 배포할 때마다 이 값만 바꾸면, 켜져 있는 모든 화면(전광판 등)이 10분 안에 자동 새로고침됨
-const APP_VERSION="2026-11-12-v4";
+const APP_VERSION="2026-12-29-v7";
 // 대량납품 업체 판별 (DB에 use_vendor 설정이 없을 때의 기본값 판단용)
 const BULK_CH = "대량납품";
 const isBulkCh = name => (name || "").trim() === BULK_CH;
@@ -11840,31 +11840,72 @@ function App() {
     }
     // 인쇄용 HTML 이스케이프 (비고/업체명에 <, & 등이 들어가도 안전하게)
     const esc = v => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    const num = v => Number(v || 0).toLocaleString();
+    const withDay = d => {
+      const t = new Date(d + "T00:00:00");
+      return isNaN(t) ? d : d + " (" + "일월화수목금토"[t.getDay()] + ")";
+    };
+    // 생산일: 화면에서 선택한 날짜. 날짜 선택 없이 전체 출력이면 주문들의 날짜 범위
+    const dates = [...new Set(pending.map(o => o.plan_date).filter(Boolean))].sort();
+    const mixed = !filterDate && new Set(pending.map(o => o.plan_date || "")).size > 1;
+    const planDateStr = filterDate ? withDay(filterDate) : !dates.length ? "미지정" : dates.length > 1 ? dates[0] + " ~ " + dates[dates.length - 1] : withDay(dates[0]);
     const rows = pending.map(o => {
-      const lotStr = o.detail?.lot ? "LOT " + o.detail.lot : "(투입 전)";
-      const finExpStr = o.detail?.finExp ? fmtDate(o.detail.finExp) : "-";
       const ch = channels.find(c => c.name === o.channel);
-      const chColor = ch?.color || "#5a6a5a";
-      const chColor2 = ch?.color2 || null;
-      const companyName = o.channel || "-";
-      const lineLabel = o.line === "B" ? "🔵 B라인" : "🟢 A라인";
-      const lineColor = o.line === "B" ? "#1a5fa8" : "#2a7a2a";
-      const lineBadge = "<span style='display:inline-block;background:" + lineColor + ";color:#fff;border:3px solid rgba(255,255,255,.8);border-radius:8px;padding:6px 16px;font-weight:900;font-size:15px;-webkit-print-color-adjust:exact;print-color-adjust:exact;letter-spacing:.5px;margin-right:8px;'>" + lineLabel + "</span>";
-      const details = (o.detail?.details || []).map(d => "<tr><td style='padding:4px 10px;border:1px solid #ccc;'>" + d.sCode + "</td><td style='padding:4px 10px;border:1px solid #ccc;'>" + sName(d.sCode) + "</td><td style='padding:4px 10px;border:1px solid #ccc;text-align:center;'>" + d.total + "개</td><td style='padding:4px 10px;border:1px solid #ccc;text-align:center;'>" + fmtExp(d) + "</td></tr>").join("");
-      const detailTable = o.detail?.details?.length > 0 ? "<table style='width:100%;border-collapse:collapse;margin-top:6px;font-size:12px;'><tr style='background:#f0f0f0;'><th style='padding:4px 10px;border:1px solid #ccc;'>코드</th><th style='padding:4px 10px;border:1px solid #ccc;'>낱개명</th><th style='padding:4px 10px;border:1px solid #ccc;'>수량</th><th style='padding:4px 10px;border:1px solid #ccc;'>소비기한</th></tr>" + details + "</table>" : "";
-      // 반반 색상 뱃지 (8번, 9번 — 인쇄용 크게)
-      const badgeBg = chColor2 ? "linear-gradient(90deg," + chColor + " 50%," + chColor2 + " 50%)" : chColor;
-      // 업체 뱃지 — 이름이 길면 줄바꿈 (단어 단위), 최대 폭 제한
-      const chBadge = "<span style='display:inline-block;max-width:100%;background:" + badgeBg + ";color:#fff;border:3px solid rgba(255,255,255,.8);border-radius:8px;padding:6px 18px;font-weight:800;font-size:17px;line-height:1.3;white-space:normal;word-break:keep-all;overflow-wrap:anywhere;-webkit-print-color-adjust:exact;print-color-adjust:exact;text-shadow:0 1px 3px rgba(0,0,0,.6);letter-spacing:.3px;'>" + esc(companyName) + "</span>";
-      // 납품업체명 — 흰 바탕 검정 글씨로 크게 (색상 뱃지보다 인쇄 시 잘 보임)
-      const vendorBox = o.bulk_vendor ? "<div style='margin-top:8px;padding:8px 14px;background:#fff;border:2px solid #222;border-radius:6px;display:flex;align-items:baseline;gap:10px;'>" + "<span style='font-size:12px;font-weight:700;color:#555;white-space:nowrap;'>🏢 납품처</span>" + "<span style='font-size:20px;font-weight:900;color:#111;line-height:1.3;word-break:keep-all;overflow-wrap:anywhere;'>" + esc(o.bulk_vendor) + "</span></div>" : "";
-      // 출고정보 (출고일/배송구분/비고) — 값이 있는 것만 표로
-      const shipCells = [o.ship_date ? ["📅 출고일", esc(fmtShipDate(o.ship_date))] : null, o.ship_type ? ["🚚 배송구분", esc(o.ship_type)] : null, o.ship_note ? ["📝 비고", esc(o.ship_note)] : null].filter(Boolean);
-      const shipBox = shipCells.length ? "<table style='width:100%;border-collapse:collapse;margin-top:8px;font-size:14px;table-layout:auto;'><tr>" + shipCells.map(([l, v], i) => "<th style='padding:6px 10px;border:1px solid #999;background:#fff4d6;white-space:nowrap;font-size:12px;width:1%;'>" + l + "</th><td style='padding:6px 10px;border:1px solid #999;font-weight:700;word-break:keep-all;overflow-wrap:anywhere;" + (l.includes("비고") ? "" : "white-space:nowrap;") + "'>" + v + "</td>").join("") + "</tr></table>" : "";
-      return "<div style='border:2px solid #ccc;border-radius:8px;padding:14px 18px;margin-bottom:16px;page-break-inside:avoid;'>" + "<div style='background:#f5f5f5;border-radius:6px;padding:10px 14px;margin-bottom:10px;border:1px solid #ddd;'>" + "<div style='display:flex;align-items:center;gap:10px;flex-wrap:wrap;'>" + lineBadge + chBadge + "<span style='background:#5a7a3a;color:#fff;border-radius:5px;padding:4px 12px;font-weight:700;font-size:14px;white-space:nowrap;'>📅 생산 " + (o.plan_date || "-") + "</span>" + "</div>" + vendorBox + shipBox + "</div>" + "<div style='display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap;'>" + "<span style='background:#5a7a4a;color:#fff;border-radius:5px;padding:2px 8px;font-weight:700;font-size:12px;'>P" + o.priority + "</span>" + "<span style='font-size:11px;color:#888;'>[" + o.p_code + "]</span>" + "<span style='font-weight:700;font-size:15px;'>" + pName(o.p_code) + "</span>" + "<span style='font-weight:700;font-size:14px;'>생산수량: <b>" + o.qty + "개</b></span>" + "<span style='color:#155a15;font-weight:700;'>" + lotStr + "</span>" + "<span>소비기한: <b style='color:#8a2000;'>" + finExpStr + "</b></span>" + "</div>" + detailTable + "</div>";
+      const c1 = esc(ch?.color || "#5a6a5a");
+      const c2 = esc(ch?.color2 || ch?.color || "#5a6a5a");
+      const isB = o.line === "B";
+      const tags = "<div class='tags'><span class='line " + (isB ? "b" : "a") + "'>" + (isB ? "B" : "A") + "라인</span>" + "<span class='ch'><i style='background:linear-gradient(90deg," + c1 + " 50%," + c2 + " 50%)'></i>" + esc(o.channel || "-") + "</span></div>";
+      const name = "<div class='name'>" + esc(pName(o.p_code)) + "<span class='sub'>" + esc(o.p_code) + "</span>" + (mixed ? "<span class='sub'>생산일 " + esc(o.plan_date || "미지정") + "</span>" : "") + "<span class='sub pr'>P" + esc(o.priority) + "</span></div>";
+      // 납품처·출고정보 — 값이 있는 것만
+      const info = [["납품처", o.bulk_vendor], ["출고일", fmtShipDate(o.ship_date)], ["배송구분", o.ship_type], ["비고", o.ship_note]].filter(x => x[1]);
+      const infoBox = info.length ? "<dl>" + info.map(([l, v]) => "<div><dt>" + l + "</dt><dd>" + esc(v) + "</dd></div>").join("") + "</dl>" : "";
+      // 생산수량 · LOT 번호 — 현장에서 가장 먼저 보는 값이라 이 박스만 굵게 강조 (글씨는 라인·업체 표시와 비슷한 크기)
+      const main = "<div class='main'><div class='qty'><label>생산수량</label><b>" + num(o.qty) + "<small>개</small></b></div>" + "<div class='lot'><label>LOT 번호</label>" + (o.detail?.lot ? "<b>" + esc(o.detail.lot) + "</b>" : "<b class='none'>투입 전</b>") + "</div></div>";
+      const ds = o.detail?.details || [];
+      const table = ds.length ? "<table><thead><tr><th>코드</th><th>낱개명</th><th class='r'>수량</th><th class='r'>소비기한</th></tr></thead><tbody>" + ds.map(d => "<tr><td>" + esc(d.sCode) + "</td><td>" + esc(sName(d.sCode)) + "</td><td class='r'>" + num(d.total) + "개</td><td class='r'>" + esc(fmtExp(d)) + "</td></tr>").join("") + "</tbody></table>" : "";
+      return "<section><div class='top'>" + tags + main + "</div>" + name + infoBox + table + "</section>";
     }).join("");
-    const todayStr = new Date().toLocaleDateString("ko-KR");
-    const html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><title>생산계획서</title>" + "<style>body{font-family:'Noto Sans KR',sans-serif;padding:30px;color:#222;}" + "@media print{@page{margin:15mm;}*{-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important;}}</style>" + "</head><body>" + "<div style='display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:20px;border-bottom:2px solid #333;padding-bottom:10px;'>" + "<div><h2 style='margin:0;'>드립백 생산계획서</h2><div style='color:#666;font-size:13px;'>" + (filterDate ? filterDate + " · " : "") + pending.length + "건</div></div>" + "<div style='text-align:right;font-size:13px;color:#666;'><div>생산일: <b>" + (planInfo.planDate || todayStr) + "</b></div><div>출력일: " + todayStr + "</div></div>" + "</div>" + rows + "<div style='margin-top:30px;border-top:1px solid #ccc;padding-top:16px;display:flex;gap:40px;font-size:13px;color:#555;'>" + "<span>확인: ___________</span><span>담당: ___________</span><span>팀장: ___________</span>" + "</div></body></html>";
+    const css = `
+      *{box-sizing:border-box;margin:0;padding:0;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+      body{font-family:'Malgun Gothic','맑은 고딕','Apple SD Gothic Neo','Noto Sans KR',sans-serif;background:#fff;color:#1b1f1c;width:182mm;margin:30px auto;font-size:13px;line-height:1.45;font-variant-numeric:tabular-nums}
+      header{padding-bottom:16px;border-bottom:2px solid #1b1f1c}
+      h1{font-size:26px;font-weight:700;letter-spacing:-.8px;line-height:1.2;margin-bottom:10px}
+      .date{font-size:16px;font-weight:700}
+      .sub{font-size:12px;font-weight:400;color:#69706b}
+      section{padding:18px 0 20px;border-bottom:1px solid #c9cec9;break-inside:avoid;page-break-inside:avoid}
+      section:last-child{border-bottom:0}
+      .top{display:flex;align-items:center;gap:16px}
+      .tags{display:flex;align-items:center;gap:14px;flex-shrink:0;max-width:270px}
+      .line{color:#fff;font-weight:700;font-size:15px;padding:3px 12px;border-radius:4px;white-space:nowrap}
+      .line.a{background:#24703a}
+      .line.b{background:#1a5fa8}
+      .ch{display:flex;align-items:center;gap:8px;font-size:16px;font-weight:700;min-width:0;overflow-wrap:anywhere;word-break:keep-all}
+      .ch i{width:26px;height:18px;border-radius:3px;flex-shrink:0}
+      .name{display:flex;align-items:baseline;font-size:18px;font-weight:700;letter-spacing:-.3px;margin:12px 0 8px;word-break:keep-all;overflow-wrap:anywhere}
+      .name .sub{margin-left:10px;letter-spacing:0;white-space:nowrap}
+      .name .pr{margin-left:auto}
+      dl{display:flex;flex-wrap:wrap;gap:4px 28px;margin-bottom:4px}
+      dl div{display:flex;gap:8px;align-items:baseline;min-width:0}
+      dt{font-size:12px;color:#69706b;white-space:nowrap}
+      dd{font-size:15px;font-weight:700;word-break:keep-all;overflow-wrap:anywhere;min-width:0}
+      .main{flex:1;min-width:0;display:flex;border:2px solid #1b1f1c;border-radius:6px}
+      .main>div{display:flex;align-items:baseline;gap:10px;padding:5px 14px}
+      .qty{flex-shrink:0;border-right:1px solid #1b1f1c}
+      .lot{flex:1;min-width:0}
+      .main label{font-size:12px;color:#4b524d;white-space:nowrap;flex-shrink:0}
+      .main b{font-size:18px;font-weight:700;line-height:1.35}
+      .qty b{white-space:nowrap}
+      .lot b{min-width:0;overflow-wrap:anywhere}
+      .main small{font-size:14px;margin-left:2px}
+      .main .none{color:#69706b}
+      table{width:100%;border-collapse:collapse;margin-top:6px}
+      th{font-size:12px;font-weight:400;color:#69706b;text-align:left;padding:4px 16px;border-bottom:1px solid #aab0ab;white-space:nowrap}
+      td{padding:6px 16px;border-bottom:1px solid #e4e7e4}
+      tbody tr:last-child td{border-bottom:0}
+      th.r,td.r{text-align:right;white-space:nowrap}
+      @page{size:A4;margin:14mm}
+      @media print{body{margin:0}}`;
+    const html = "<!DOCTYPE html><html lang='ko'><head><meta charset='UTF-8'><title>생산계획서</title><style>" + css + "</style></head><body>" + "<header><div><h1>드립백 생산계획서</h1><div class='date'>생산일 " + esc(planDateStr) + "</div><div class='sub'>주문 " + pending.length + "건, " + new Date().toLocaleDateString("ko-KR") + " 출력</div></div>" + "</header><main>" + rows + "</main></body></html>";
     const iframe = document.createElement("iframe");
     iframe.style.cssText = "position:fixed;top:0;left:0;width:100%;height:100%;border:none;z-index:99999;background:#fff;";
     document.body.appendChild(iframe);
